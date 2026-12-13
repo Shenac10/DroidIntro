@@ -1337,6 +1337,9 @@ export function renderFrame(
 
     ctx.save()
     ctx.globalAlpha = s3Alpha * enter3
+    // The player card glides in from the left and settles softly into place.
+    const cardSlide = easeOutQuart(segmentProgress(t, 10.72, 11.65))
+    ctx.translate(-(1 - cardSlide) * 120 * sx, 0)
 
     const cardW = 360 * sx
     const cardH = 560 * sy
