@@ -1,0 +1,322 @@
+import { useState } from 'react'
+import './App.css'
+import { getProfile, type DroidProfile, type DroidPlay } from './api/osudroid'
+import { getBeatmapByMd5, type HinaiBeatmapLookup } from './api/hinai'
+
+function App() {
+  const [player, setPlayer] = useState('')
+  const [beatmap, setBeatmap] = useState('')
+  const [selectedPlay, setSelectedPlay] = useState<DroidPlay | null>(null)
+  const [mapData, setMapData] = useState<HinaiBeatmapLookup | null>(null)
+  const [mapLoading, setMapLoading] = useState(false)
+  const [mapError, setMapError] = useState('')
+  const [advanced, setAdvanced] = useState(false)
+  const [profile, setProfile] = useState<DroidProfile | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [avatarError, setAvatarError] = useState(false)
+  const [bannerError, setBannerError] = useState(false)
+  const [backgroundError, setBackgroundError] = useState(false)
+
+  async function handleGenerate() {
+    setLoading(true)
+    setError('')
+
+    try {
+      const data = await getProfile(player)
+      setProfile(data)
+      setSelectedPlay(null)
+      setMapData(null)
+      setMapError('')
+      setBeatmap('')
+      setAvatarError(false)
+      setBannerError(false)
+      setBackgroundError(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unknown error')
+      setProfile(null)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+
+  async function handleSelectPlay(scoreId: string) {
+    const play = profile?.Top50Plays?.find(
+      item => String(item.ScoreId) === scoreId
+    )
+    if (!play) return
+
+    setSelectedPlay(play)
+    setMapData(null)
+    setMapError('')
+    setMapLoading(true)
+
+    try {
+      const data = await getBeatmapByMd5(play.MapHash)
+      setMapData(data)
+      setBeatmap(`${data.beatmapset.artist} - ${data.beatmapset.title} [${data.version}]`)
+    } catch (err) {
+      setMapError(err instanceof Error ? err.message : 'Beatmap lookup failed.')
+    } finally {
+      setMapLoading(false)
+    }
+  }
+
+  return (
+    <main className="app">
+      <header className="topbar">
+        <a className="brand" href="#">
+          <span className="brand-icon">D</span>
+          <span>Droid<span className="brand-accent">Intro</span></span>
+        </a>
+        <span className="version">BETA · 0.1.0</span>
+      </header>
+
+      <section className="workspace">
+        <div className="heading">
+          <span className="eyebrow">OSU!DROID INTRO GENERATOR</span>
+          <h1>Create your <span>moment.</span></h1>
+          <p>Transform your gameplay into a cinematic experience.</p>
+        </div>
+
+        <div className="editor-grid">
+          <section className="preview-panel">
+            <div className="panel-heading">
+              <div>
+                <span className="panel-label">LIVE PREVIEW</span>
+                <h2>Your introduction</h2>
+              </div>
+              <span className="preview-status">
+                {profile ? 'PROFILE LOADED' : 'PREVIEW'}
+              </span>
+            </div>
+
+            <div className="preview">
+              {profile && (
+                <img
+                  className="preview-background"
+                  src={
+                    !bannerError
+                      ? `https://new.osudroid.moe/api2/frontend/banner/userid/${profile.UserId}`
+                      : !backgroundError
+                        ? `https://new.osudroid.moe/api2/frontend/avatar/userid/${profile.UserId}?size=256`
+                        : ''
+                  }
+                  alt=""
+                  onError={() => {
+                    if (!bannerError) {
+                      setBannerError(true)
+                    } else {
+                      setBackgroundError(true)
+                    }
+                  }}
+                />
+              )}
+              <div className="preview-overlay" />
+              <div className="preview-glow" />
+              <div className="preview-content">
+                <span className="preview-overline">PLAYER PRESENTATION</span>
+
+                <div className="avatar-placeholder">
+                  {profile && !avatarError ? (
+                    <img
+                      src={`https://new.osudroid.moe/api2/frontend/avatar/userid/${profile.UserId}?size=256`}
+                      alt={`${profile.Username} avatar`}
+                      onError={() => setAvatarError(true)}
+                    />
+                  ) : (
+                    profile ? profile.Username.charAt(0).toUpperCase() : '?'
+                  )}
+                </div>
+
+                <h2>{profile?.Username ?? 'YOUR NAME'}</h2>
+
+                <span className="preview-subtitle">
+                  {profile
+                    ? `OSU!DROID PLAYER · ${profile.Region.toUpperCase()}`
+                    : 'OSU!DROID PLAYER'}
+                </span>
+
+                {profile && (
+                  <div className="profile-stats">
+                    <div>
+                      <strong>#{profile.GlobalRank.toLocaleString()}</strong>
+                      <span>GLOBAL RANK</span>
+                    </div>
+                    <div>
+                      <strong>#{profile.CountryRank.toLocaleString()}</strong>
+                      <span>NATIONAL RANK</span>
+                    </div>
+                    <div>
+                      <strong>{profile.OverallPP.toLocaleString()}</strong>
+                      <span>TOTAL PP</span>
+                    </div>
+                    <div>
+                      <strong>{(profile.OverallAccuracy * 100).toFixed(2)}%</strong>
+                      <span>ACCURACY</span>
+                    </div>
+                  </div>
+                )}
+
+                <div className="preview-divider" />
+
+                <span className="preview-map">
+                  {beatmap.trim() || 'BEATMAP INTRODUCTION'}
+                </span>
+
+                {profile && (
+                  <span className="preview-subtitle">
+                    {profile.OverallPlaycount.toLocaleString()} PLAYS
+                  </span>
+                )}
+              </div>
+
+              <span className="preview-resolution">16:9 · 1920 × 1080</span>
+            </div>
+
+            <div className="timeline">
+              <span className="timeline-dot active" />
+              <span className="timeline-line" />
+              <span className="timeline-dot" />
+              <span className="timeline-line" />
+              <span className="timeline-dot" />
+              <span className="timeline-line" />
+              <span className="timeline-dot" />
+            </div>
+
+            <div className="timeline-labels">
+              <span>Player</span>
+              <span>Beatmap</span>
+              <span>Final scene</span>
+              <span>Gameplay</span>
+            </div>
+          </section>
+
+          <aside className="settings-panel">
+            <div className="panel-heading">
+              <div>
+                <span className="panel-label">CONFIGURATION</span>
+                <h2>Build your intro</h2>
+              </div>
+              <span className="step-count">01 / 03</span>
+            </div>
+
+            <div className="field-group">
+              <label htmlFor="player">PLAYER</label>
+              <input
+                id="player"
+                value={player}
+                onChange={(e) => setPlayer(e.target.value)}
+                placeholder="Enter player UID or username"
+              />
+              <span className="field-hint">
+                Your osu!droid profile will be used.
+              </span>
+            </div>
+
+            <div className="field-group">
+                  <label htmlFor="top50">TOP 50 PLAYS</label>
+                  <select
+                    id="top50"
+                    value={selectedPlay ? String(selectedPlay.ScoreId) : ''}
+                    onChange={(e) => handleSelectPlay(e.target.value)}
+                    disabled={!profile || mapLoading}
+                  >
+                    <option value="">
+                      {!profile ? 'Load a player first' : 'Select a Top 50 play'}
+                    </option>
+                    {profile?.Top50Plays?.map((play) => (
+                      <option key={play.ScoreId} value={String(play.ScoreId)}>
+                        {play.Filename}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="field-hint">
+                    Choose a play from the loaded player's best 50 scores.
+                  </span>
+                  {mapLoading && <span className="field-hint">Loading beatmap...</span>}
+                  {mapError && <p className="editor-error">{mapError}</p>}
+                  {mapData && (
+                    <div className="field-hint">
+                      <strong>{mapData.beatmapset.artist} - {mapData.beatmapset.title}</strong>
+                      <br />
+                      {mapData.version} · {mapData.difficulty_rating.toFixed(2)}★
+                      <br />
+                      {mapData.bpm ?? '—'} BPM · CS {mapData.cs ?? '—'} · AR {mapData.ar ?? '—'} · OD {mapData.accuracy ?? '—'}
+                    </div>
+                  )}
+                </div>
+
+                <div className="field-group">
+                  <label htmlFor="beatmap">MANUAL BEATMAP</label>
+                  <input
+                    id="beatmap"
+                    value={beatmap}
+                    onChange={(e) => {
+                      setBeatmap(e.target.value)
+                      setSelectedPlay(null)
+                      setMapData(null)
+                      setMapError('')
+                    }}
+                    placeholder="Enter beatmap ID or title"
+                  />
+                  <span className="field-hint">
+                    You can also enter a beatmap manually.
+                  </span>
+                </div>
+
+            <button
+              className="advanced-toggle"
+              onClick={() => setAdvanced(!advanced)}
+              type="button"
+            >
+              <span>Advanced settings</span>
+              <span>{advanced ? '−' : '+'}</span>
+            </button>
+
+            {advanced && (
+              <div className="advanced-content">
+                <div className="field-group">
+                  <label>COLOR PALETTE</label>
+                  <div className="palette-options">
+                    <span className="color-swatch violet" />
+                    <span className="color-swatch cyan" />
+                    <span className="color-swatch pink" />
+                    <span className="color-swatch blue" />
+                  </div>
+                  <span className="field-hint">
+                    More customization options coming soon.
+                  </span>
+                </div>
+              </div>
+            )}
+
+            <button
+              className="generate-button"
+              type="button"
+              onClick={handleGenerate}
+              disabled={loading || !player.trim()}
+            >
+              {loading ? 'Loading profile...' : 'Generate introduction'}
+              <span>↗</span>
+            </button>
+
+            {error && <p className="editor-error">{error}</p>}
+
+            <p className="editor-note">
+              Your introduction will be customized around your gameplay.
+            </p>
+          </aside>
+        </div>
+      </section>
+
+      <footer className="footer">
+        <span>DROIDINTRO</span>
+        <span>MADE FOR THE OSU!DROID COMMUNITY</span>
+      </footer>
+    </main>
+  )
+}
+
+export default App
