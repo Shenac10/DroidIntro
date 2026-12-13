@@ -1,0 +1,69 @@
+:root {
+  font-family: Inter, system-ui, sans-serif;
+  color: #f2f3fa;
+  background: #080a12;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+
+  --bg: #080a12;
+  --panel: #111522;
+  --panel-soft: #171d2d;
+  --border: rgba(160, 174, 210, 0.13);
+  --text: #aab2c8;
+  --text-h: #f2f3fa;
+  --accent: #a78bfa;
+  --accent-cyan: #67e8f9;
+  --sans: Inter, system-ui, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  min-height: 100vh;
+  background:
+    radial-gradient(ellipse at 50% -20%, #252044 0%, transparent 55%),
+    var(--bg);
+}
+
+button,
+input {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+#root {
+  width: 100%;
+  min-height: 100vh;
+  margin: 0 auto;
+}
+
+h1, h2, h3, p {
+  margin-top: 0;
+}
+
+::selection {
+  color: white;
+  background: #805ad5;
+}
+
+.material-you {
+  --bg: #151321;
+  --panel: #211d30;
+  --panel-soft: #302a43;
+  --border: rgba(215, 199, 255, 0.2);
+  --text: #d0c7df;
+  --text-h: #f5efff;
+  --accent: #d0bcff;
+  --accent-cyan: #b8c8ff;
+}
+.material-you {
+  background: radial-gradient(ellipse at 50% -20%, #40365d 0%, transparent 58%), var(--bg);
+}
