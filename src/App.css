@@ -624,3 +624,15 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   border-radius: 50%;
   background: linear-gradient(135deg, #d0bcff 0 50%, #b8c8ff 50% 100%);
 }
+
+.preview-quality {
+  display: grid;
+  gap: 6px;
+  margin-top: 14px;
+}
+
+.preview-quality > label {
+  color: #8b96b2;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+}

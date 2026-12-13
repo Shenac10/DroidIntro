@@ -73,6 +73,17 @@ export interface ScoreSearchOptions {
 
 const API = 'https://new.osudroid.moe/api2/frontend'
 
+/**
+ * A score-search page is "full" at 50 scores or more (the server answers with up to 100).
+ * Anything shorter is the last page. Using a floor instead of an exact size keeps paging
+ * working whichever page size the server uses.
+ */
+export const SCORE_PAGE_FLOOR = 50
+
+export function scorePageHasMore(page: readonly unknown[]): boolean {
+  return page.length >= SCORE_PAGE_FLOOR
+}
+
 export function normalizeScoreAccuracy(score: Pick<OsuDroidScore, 'accuracy' | 'perfect' | 'good' | 'bad' | 'miss'>): number {
   // score-search already returns the server-calculated accuracy. Prefer it:
   // rebuilding it from judgements alone loses slider-head/tick/repeat/end data.

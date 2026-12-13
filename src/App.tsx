@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import './App.css'
-import { getModsForScore, getProfile, getScores, type DroidProfile, type OsuDroidScore } from './api/osudroid'
+import { getModsForScore, getProfile, getScores, scorePageHasMore, type DroidProfile, type OsuDroidScore } from './api/osudroid'
+import { BeatmapLibrary } from './BeatmapLibrary'
 import { getExactBeatmap, type HinaiBeatmapLookup } from './api/hinai'
 import {
   createBlurredTexture,
-  formatScoreMods,
   renderFrame,
   TOTAL_DURATION,
   type RenderTextures,
@@ -34,6 +34,18 @@ async function loadFirstImage(urls: Array<string | null | undefined>): Promise<H
   }
   return null
 }
+
+/**
+ * Internal resolution of the live preview. Every frame is fully repainted, so the number of
+ * pixels is what decides how smooth it feels on a phone. Exports use their own resolution.
+ */
+const PREVIEW_QUALITIES = [
+  { id: 'fast', label: 'Fast · 640×360', width: 640, height: 360 },
+  { id: 'balanced', label: 'Balanced · 960×540', width: 960, height: 540 },
+  { id: 'sharp', label: 'Sharp · 1280×720', width: 1280, height: 720 },
+] as const
+
+type PreviewQualityId = (typeof PREVIEW_QUALITIES)[number]['id']
 
 function App() {
   const [player, setPlayer] = useState('')
@@ -67,6 +79,8 @@ function App() {
   const [accentSecondary, setAccentSecondary] = useState('#67e8f9')
   const [materialYou, setMaterialYou] = useState(false)
   const [assetsVersion, setAssetsVersion] = useState(0)
+  const [previewQuality, setPreviewQuality] = useState<PreviewQualityId>('balanced')
+  const previewSize = PREVIEW_QUALITIES.find((quality) => quality.id === previewQuality) ?? PREVIEW_QUALITIES[1]
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const audioRef = useRef<HTMLAudioElement | null>(null)
@@ -156,7 +170,11 @@ function App() {
 
       const medallionImg = coverImg ?? backgroundImg
       texturesRef.current.cover = medallionImg
-      texturesRef.current.coverBlurred = medallionImg ? createBlurredTexture(medallionImg, 1200, 1200, 30) : null
+      // coverBlurred is only the fallback backdrop used when the full background is unavailable;
+      // blurring a 1200×1200 canvas for nothing froze the page for a moment on every map change.
+      texturesRef.current.coverBlurred = !backgroundImg && medallionImg
+        ? createBlurredTexture(medallionImg, 1200, 1200, 30)
+        : null
       texturesRef.current.beatmapBackground = backgroundImg
       // Softer blur at a higher resolution than the profile banner so the map art stays recognisable.
       texturesRef.current.beatmapBackgroundBlurred = backgroundImg
@@ -218,7 +236,7 @@ function App() {
     return () => {
       if (rafId) cancelAnimationFrame(rafId)
     }
-  }, [playing, exporting, profile, selectedScore, mapData, beatmap, accentPrimary, accentSecondary, materialYou, assetsVersion])
+  }, [playing, exporting, profile, selectedScore, mapData, beatmap, accentPrimary, accentSecondary, materialYou, assetsVersion, previewQuality])
 
   useEffect(() => {
     if (playing || exporting) return
@@ -241,13 +259,47 @@ function App() {
       canvas.width,
       canvas.height,
     )
-  }, [timelineTime, playing, exporting, profile, selectedScore, mapData, beatmap, accentPrimary, accentSecondary, materialYou, assetsVersion])
+  }, [timelineTime, playing, exporting, profile, selectedScore, mapData, beatmap, accentPrimary, accentSecondary, materialYou, assetsVersion, previewQuality])
 
-  function seekTo(seconds: number) {
+  const seekTo = useCallback((seconds: number) => {
     const clamped = Math.max(0, Math.min(TOTAL_DURATION - 0.01, seconds))
     timeRef.current = clamped
     setTimelineTime(clamped)
-  }
+  }, [])
+
+  const handleSelectScore = useCallback(async (score: OsuDroidScore, jumpToResults = false) => {
+    const requestId = ++mapRequestRef.current
+    setSelectedScore(score)
+    setSelectedMapHash(score.hash)
+    setMapData(null)
+    setMapError('')
+    setMapLoading(true)
+    if (jumpToResults) {
+      seekTo(11.1)
+    }
+
+    // score-search does not include mods: fetch them from the leaderboard in parallel with the map.
+    void getModsForScore(score.hash, score.id, score.uid)
+      .then((mods) => {
+        if (!mods || requestId !== mapRequestRef.current) return
+        setSelectedScore((current) => (current?.id === score.id ? { ...current, mods } : current))
+        setScores((previous) => previous.map((item) => (item.id === score.id ? { ...item, mods } : item)))
+      })
+      .catch((err) => console.warn('[DroidIntro] No se pudieron recuperar los mods:', err))
+
+    try {
+      const data = await getExactBeatmap(score.hash)
+      if (requestId !== mapRequestRef.current) return
+      setMapData(data)
+      setBeatmap(`${data.beatmapset.artist} - ${data.beatmapset.title} [${data.version}]`)
+    } catch (err) {
+      if (requestId === mapRequestRef.current) {
+        setMapError(err instanceof Error ? err.message : 'Beatmap lookup failed.')
+      }
+    } finally {
+      if (requestId === mapRequestRef.current) setMapLoading(false)
+    }
+  }, [seekTo])
 
   async function handleGenerate() {
     const requestId = ++profileRequestRef.current
@@ -280,7 +332,7 @@ function App() {
           page: 0,
         })
         setScores(firstPage)
-        setHistoryHasMore(firstPage.length === 100)
+        setHistoryHasMore(scorePageHasMore(firstPage))
         if (firstPage.length > 0) {
           void handleSelectScore(firstPage[0], false)
         }
@@ -297,41 +349,7 @@ function App() {
     }
   }
 
-  async function handleSelectScore(score: OsuDroidScore, jumpToResults = false) {
-    const requestId = ++mapRequestRef.current
-    setSelectedScore(score)
-    setSelectedMapHash(score.hash)
-    setMapData(null)
-    setMapError('')
-    setMapLoading(true)
-    if (jumpToResults) {
-      seekTo(11.1)
-    }
-
-    // score-search does not include mods: fetch them from the leaderboard in parallel with the map.
-    void getModsForScore(score.hash, score.id, score.uid)
-      .then((mods) => {
-        if (!mods || requestId !== mapRequestRef.current) return
-        setSelectedScore((current) => (current?.id === score.id ? { ...current, mods } : current))
-        setScores((previous) => previous.map((item) => (item.id === score.id ? { ...item, mods } : item)))
-      })
-      .catch((err) => console.warn('[DroidIntro] No se pudieron recuperar los mods:', err))
-
-    try {
-      const data = await getExactBeatmap(score.hash)
-      if (requestId !== mapRequestRef.current) return
-      setMapData(data)
-      setBeatmap(`${data.beatmapset.artist} - ${data.beatmapset.title} [${data.version}]`)
-    } catch (err) {
-      if (requestId === mapRequestRef.current) {
-        setMapError(err instanceof Error ? err.message : 'Beatmap lookup failed.')
-      }
-    } finally {
-      if (requestId === mapRequestRef.current) setMapLoading(false)
-    }
-  }
-
-  async function loadMoreHistory() {
+  const loadMoreHistory = useCallback(async () => {
     if (!profile || historyLoading || !historyHasMore) return
     const nextPage = historyPage + 1
     setHistoryLoading(true)
@@ -343,17 +361,20 @@ function App() {
         order: 'date',
         page: nextPage,
       })
-      setScores((previous) => [...previous, ...nextScores])
+      setScores((previous) => {
+        const known = new Set(previous.map((item) => item.id))
+        return [...previous, ...nextScores.filter((item) => !known.has(item.id))]
+      })
       setHistoryPage(nextPage)
-      setHistoryHasMore(nextScores.length === 100)
+      setHistoryHasMore(scorePageHasMore(nextScores))
     } catch (err) {
       setHistoryError(err instanceof Error ? err.message : 'Could not load more scores.')
     } finally {
       setHistoryLoading(false)
     }
-  }
+  }, [profile, historyLoading, historyHasMore, historyPage])
 
-  async function searchAllHistory() {
+  const searchAllHistory = useCallback(async () => {
     if (!profile || historyLoading || searchingAll || !historyHasMore) return
     setSearchingAll(true)
     setHistoryError('')
@@ -380,7 +401,7 @@ function App() {
         loaded++
         setSearchProgress(loaded)
         setHistoryPage(page)
-        hasMore = nextScores.length === 100
+        hasMore = scorePageHasMore(nextScores)
         setHistoryHasMore(hasMore)
       }
     } catch (err) {
@@ -388,7 +409,16 @@ function App() {
     } finally {
       setSearchingAll(false)
     }
-  }
+  }, [profile, historyLoading, searchingAll, historyHasMore, historyPage])
+
+  // Stable handlers for the memoised library panel, so the 4 Hz preview clock never re-renders it.
+  const toggleLibrary = useCallback(() => setHistoryCollapsed((value) => !value), [])
+  const changeMapQuery = useCallback((query: string) => {
+    setMapQuery(query)
+    setSelectedMapHash('')
+  }, [])
+  const selectMapHash = useCallback((hash: string) => setSelectedMapHash(hash), [])
+  const pickScore = useCallback((score: OsuDroidScore) => { void handleSelectScore(score, true) }, [handleSelectScore])
 
   async function handleExportVideo() {
     if (exporting) return
@@ -441,27 +471,6 @@ function App() {
       exportAbortRef.current = null
     }
   }
-
-  const playedMaps = useMemo(() => {
-    const counts = new Map<string, { hash: string; name: string; count: number }>()
-    for (const score of scores) {
-      const existing = counts.get(score.hash)
-      if (existing) {
-        existing.count += 1
-      } else {
-        counts.set(score.hash, { hash: score.hash, name: score.filename, count: 1 })
-      }
-    }
-    return Array.from(counts.values())
-  }, [scores])
-
-  const filteredMaps = playedMaps
-    .filter((item) => item.name.toLowerCase().includes(mapQuery.trim().toLowerCase()))
-    .slice(0, 8)
-
-  const selectedMapScores = scores.filter(
-    (score) => !selectedMapHash || score.hash === selectedMapHash,
-  )
 
   // Resolve the preview for this exact difficulty so alternate AudioFilename entries are respected.
   const audioUrl = mapData?.id
@@ -652,8 +661,8 @@ function App() {
             <div className="preview canvas-stage">
               <canvas
                 ref={canvasRef}
-                width={1280}
-                height={720}
+                width={previewSize.width}
+                height={previewSize.height}
                 className="preview-canvas"
               />
             </div>
@@ -717,6 +726,21 @@ function App() {
                 03 · Results (11–18s)
               </button>
             </div>
+
+            <div className="preview-quality">
+              <label htmlFor="preview-quality">PREVIEW QUALITY</label>
+              <select
+                id="preview-quality"
+                className="preset-select"
+                value={previewQuality}
+                onChange={(e) => setPreviewQuality(e.target.value as PreviewQualityId)}
+              >
+                {PREVIEW_QUALITIES.map((quality) => (
+                  <option key={quality.id} value={quality.id}>{quality.label}</option>
+                ))}
+              </select>
+              <span className="field-hint">Solo afecta a la vista previa; el vídeo exportado usa su propia resolución. Si va a tirones, baja a Fast.</span>
+            </div>
           </section>
 
           <aside className="settings-panel">
@@ -753,117 +777,27 @@ function App() {
 
             {error && <p className="editor-error">{error}</p>}
 
-            <div className="field-group beatmap-library" style={{ marginTop: 18 }}>
-              <button
-                type="button"
-                className="library-toggle"
-                aria-expanded={!historyCollapsed}
-                onClick={() => setHistoryCollapsed((value) => !value)}
-              >
-                <span>
-                  <strong>BEATMAP LIBRARY</strong>
-                  <small>
-                    {profile
-                      ? `${playedMaps.length} maps · ${scores.length} scores loaded`
-                      : 'Load a player first'}
-                  </small>
-                </span>
-                <span className="library-arrow">{historyCollapsed ? '＋' : '－'}</span>
-              </button>
-
-              {!historyCollapsed && (
-                <div className="library-content">
-                  <input
-                    className="library-search"
-                    value={mapQuery}
-                    onChange={(e) => {
-                      setMapQuery(e.target.value)
-                      setSelectedMapHash('')
-                    }}
-                    placeholder="Search maps by name..."
-                    disabled={!profile}
-                  />
-
-                  {mapQuery.trim() !== '' && historyHasMore && (
-                    <button
-                      type="button"
-                      className="library-action"
-                      onClick={() => void searchAllHistory()}
-                      disabled={searchingAll || historyLoading}
-                    >
-                      {searchingAll ? `Searching... ${searchProgress}/100 pages` : 'Search entire history'}
-                    </button>
-                  )}
-
-                  {historyError && <p className="editor-error">{historyError}</p>}
-                  {historyLoading && <p className="field-hint">Loading scores...</p>}
-
-                  {filteredMaps.length > 0 && (
-                    <div className="library-map-list">
-                      {filteredMaps.map((item) => (
-                        <button
-                          type="button"
-                          key={item.hash}
-                          className={`library-map ${selectedMapHash === item.hash ? 'active' : ''}`}
-                          onClick={() => setSelectedMapHash(item.hash)}
-                        >
-                          <span>{item.name}</span>
-                          <small>{item.count} plays</small>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  <div className="library-score-heading">
-                    <strong>{selectedMapHash ? 'MAP SCORES' : 'RECENT SCORES'}</strong>
-                    <span>{selectedMapScores.length} loaded</span>
-                  </div>
-
-                  {selectedMapHash && (
-                    <button
-                      type="button"
-                      className="library-action"
-                      onClick={() => setSelectedMapHash('')}
-                    >
-                      Show all scores
-                    </button>
-                  )}
-
-                  <div className="library-score-list">
-                    {selectedMapScores.slice(0, 30).map((score) => (
-                      <button
-                        type="button"
-                        key={score.id}
-                        className={`library-score ${selectedScore?.id === score.id ? 'active' : ''}`}
-                        onClick={() => void handleSelectScore(score, true)}
-                      >
-                        <span className="library-score-main">
-                          <strong>{score.filename}</strong>
-                          <small>
-                            {score.mark} · {(score.accuracy ?? 0).toFixed(2)}% · {score.combo != null ? `${score.combo}x` : "—"} · {formatScoreMods(score.mods)}
-                          </small>
-                        </span>
-                        <span className="library-score-pp">{(score.pp ?? 0).toFixed(2)} PP</span>
-                      </button>
-                    ))}
-                  </div>
-
-                  {historyHasMore && (
-                    <button
-                      type="button"
-                      className="library-action"
-                      onClick={() => void loadMoreHistory()}
-                      disabled={historyLoading || searchingAll}
-                    >
-                      {historyLoading ? 'Loading...' : 'Load 100 more'}
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {mapLoading && <span className="field-hint">Loading beatmap details from Hinai...</span>}
-              {mapError && <p className="editor-error">{mapError}</p>}
-            </div>
+            <BeatmapLibrary
+              hasProfile={profile !== null}
+              scores={scores}
+              collapsed={historyCollapsed}
+              mapQuery={mapQuery}
+              selectedMapHash={selectedMapHash}
+              selectedScoreId={selectedScore?.id ?? null}
+              historyHasMore={historyHasMore}
+              historyLoading={historyLoading}
+              historyError={historyError}
+              searchingAll={searchingAll}
+              searchProgress={searchProgress}
+              mapLoading={mapLoading}
+              mapError={mapError}
+              onToggle={toggleLibrary}
+              onMapQueryChange={changeMapQuery}
+              onSelectMap={selectMapHash}
+              onSelectScore={pickScore}
+              onLoadMore={loadMoreHistory}
+              onSearchAll={searchAllHistory}
+            />
 
             <div className="field-group">
               <label htmlFor="beatmap">MANUAL BEATMAP TITLE</label>

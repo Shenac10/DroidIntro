@@ -34,9 +34,76 @@ function clamp(v: number, min = 0, max = 1): number {
   return Math.max(min, Math.min(max, v))
 }
 
+// ─── Per-frame caches ────────────────────────────────────────────────────────
+// renderFrame runs up to 60-120 times per second (and once per exported frame), so
+// anything that does not change between frames must not be recomputed inside it.
+
+/** `Number#toLocaleString()` builds a new Intl.NumberFormat on every call; reuse one. */
+const integerFormatter = new Intl.NumberFormat()
+function formatInt(value: number): string {
+  return integerFormatter.format(value)
+}
+
+/**
+ * `ctx.measureText` forces text shaping and is surprisingly slow on phones. The strings
+ * drawn by the intro are static for long stretches, so memoise widths per font + text.
+ */
+const textWidthCache = new Map<string, number>()
+const TEXT_CACHE_LIMIT = 4000
+
+function textWidth(ctx: CanvasRenderingContext2D, text: string): number {
+  const key = `${ctx.font}\u0000${text}`
+  const cached = textWidthCache.get(key)
+  if (cached !== undefined) return cached
+  if (textWidthCache.size >= TEXT_CACHE_LIMIT) textWidthCache.clear()
+  const width = ctx.measureText(text).width
+  textWidthCache.set(key, width)
+  return width
+}
+
+/** The profile never changes while a video is being previewed, so derive its insights once. */
+const insightsCache = new WeakMap<DroidProfile, ReturnType<typeof getProfileInsights>>()
+function getCachedProfileInsights(profile: DroidProfile): ReturnType<typeof getProfileInsights> {
+  let insights = insightsCache.get(profile)
+  if (!insights) {
+    insights = getProfileInsights(profile)
+    insightsCache.set(profile, insights)
+  }
+  return insights
+}
+
+/** Single-entry memo (by identity) for pure functions: the selected score/map is constant across frames. */
+function memoizeLast<A, R>(compute: (a: A) => R) {
+  let hasValue = false
+  let lastA: A
+  let lastResult: R
+  return (a: A): R => {
+    if (hasValue && Object.is(a, lastA)) return lastResult
+    lastResult = compute(a)
+    lastA = a
+    hasValue = true
+    return lastResult
+  }
+}
+
+function memoizeLast2<A, B, R>(compute: (a: A, b: B) => R) {
+  let hasValue = false
+  let lastA: A
+  let lastB: B
+  let lastResult: R
+  return (a: A, b: B): R => {
+    if (hasValue && Object.is(a, lastA) && Object.is(b, lastB)) return lastResult
+    lastResult = compute(a, b)
+    lastA = a
+    lastB = b
+    hasValue = true
+    return lastResult
+  }
+}
+
 function formatOptionalCount(value: unknown): string {
   const n = Number(value)
-  return value != null && Number.isFinite(n) ? Math.round(n).toLocaleString() : '—'
+  return value != null && Number.isFinite(n) ? formatInt(Math.round(n)) : '—'
 }
 
 function formatProfileAccuracy(value: unknown): string {
@@ -45,7 +112,7 @@ function formatProfileAccuracy(value: unknown): string {
 }
 
 function formatPP(value: number | null | undefined): string {
-  return value != null && Number.isFinite(value) ? `${Math.round(value).toLocaleString()} PP` : '—'
+  return value != null && Number.isFinite(value) ? `${formatInt(Math.round(value))} PP` : '—'
 }
 
 function formatDuration(totalSeconds: number): string {
@@ -319,6 +386,14 @@ function displayMark(score: OsuDroidScore | null): string {
   return mark || '—'
 }
 
+// Frame-loop versions of the helpers above. The selected score and map stay the same
+// object for thousands of consecutive frames, so a one-entry identity memo is enough.
+const displayMarkCached = memoizeLast(displayMark)
+const formatScoreModsCached = memoizeLast(formatScoreMods)
+const getModdedBeatmapStatsCached = memoizeLast2(
+  (mapData: HinaiBeatmapLookup, mods: unknown) => getModdedBeatmapStats(mapData, mods),
+)
+
 export function createBlurredTexture(
   source: HTMLImageElement,
   targetW = 240,
@@ -386,17 +461,34 @@ function drawCoverImage(
   ctx.drawImage(img, dx, dy, dw, dh)
 }
 
+const fitTextCache = new Map<string, string>()
+
 function fitText(
   ctx: CanvasRenderingContext2D,
   text: string,
   maxWidth: number,
 ): string {
-  if (ctx.measureText(text).width <= maxWidth) return text
-  let trimmed = text
-  while (trimmed.length > 1 && ctx.measureText(`${trimmed}…`).width > maxWidth) {
-    trimmed = trimmed.slice(0, -1)
+  // Long titles used to be trimmed one character at a time with measureText on every frame.
+  const key = `${ctx.font}\u0000${Math.round(maxWidth * 100)}\u0000${text}`
+  const cached = fitTextCache.get(key)
+  if (cached !== undefined) return cached
+
+  let result = text
+  if (textWidth(ctx, text) > maxWidth) {
+    // Binary search for the longest prefix that still fits with the ellipsis.
+    let low = 1
+    let high = text.length
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2)
+      if (textWidth(ctx, `${text.slice(0, mid)}…`) <= maxWidth) low = mid
+      else high = mid - 1
+    }
+    result = `${text.slice(0, low)}…`
   }
-  return `${trimmed}…`
+
+  if (fitTextCache.size >= TEXT_CACHE_LIMIT) fitTextCache.clear()
+  fitTextCache.set(key, result)
+  return result
 }
 
 // Cache the subtle background dot-grid as a repeating pattern. Drawing hundreds
@@ -422,6 +514,60 @@ function getDotGridPattern(ctx: CanvasRenderingContext2D, step: number): CanvasP
   const pattern = ctx.createPattern(tile, 'repeat')
   if (pattern) byStep.set(step, pattern)
   return pattern
+}
+
+/** Radial vignette followed by the dot grid, exactly as they used to be painted every frame. */
+function paintStaticOverlay(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  step: number,
+) {
+  const vignette = ctx.createRadialGradient(
+    width * 0.5,
+    height * 0.5,
+    width * 0.12,
+    width * 0.5,
+    height * 0.5,
+    width * 0.72,
+  )
+  vignette.addColorStop(0, 'rgba(10, 13, 26, 0.30)')
+  vignette.addColorStop(1, 'rgba(6, 8, 15, 0.78)')
+  ctx.fillStyle = vignette
+  ctx.fillRect(0, 0, width, height)
+
+  ctx.save()
+  const dotPattern = getDotGridPattern(ctx, step)
+  if (dotPattern) {
+    ctx.fillStyle = dotPattern
+    ctx.fillRect(0, 0, width, height)
+  }
+  ctx.restore()
+}
+
+const overlayLayers = new WeakMap<HTMLCanvasElement, { key: string; layer: HTMLCanvasElement }>()
+// Above ~1440p the extra layer costs more memory than the gradient costs time.
+const MAX_CACHED_OVERLAY_PIXELS = 2560 * 1440
+
+function getStaticOverlayLayer(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  step: number,
+): HTMLCanvasElement | null {
+  if (width * height > MAX_CACHED_OVERLAY_PIXELS) return null
+  const key = `${width}x${height}|${step}`
+  const cached = overlayLayers.get(ctx.canvas)
+  if (cached && cached.key === key) return cached.layer
+
+  const layer = ctx.canvas.ownerDocument.createElement('canvas')
+  layer.width = width
+  layer.height = height
+  const layerCtx = layer.getContext('2d')
+  if (!layerCtx) return null
+  paintStaticOverlay(layerCtx, width, height, step)
+  overlayLayers.set(ctx.canvas, { key, layer })
+  return layer
 }
 
 function drawOuterFrame(
@@ -578,9 +724,9 @@ function drawVerticalStatBars(
 
   const slotWidths = bars.map((bar) => {
     ctx.font = `900 ${Math.round(valueFont)}px Inter, system-ui, sans-serif`
-    const valueW = ctx.measureText(bar.valueText).width
+    const valueW = textWidth(ctx, bar.valueText)
     ctx.font = `800 ${Math.round(labelFont)}px Inter, system-ui, sans-serif`
-    const labelW = ctx.measureText(bar.label).width
+    const labelW = textWidth(ctx, bar.label)
     return Math.max(valueW, labelW, barWidth)
   })
   const totalW = slotWidths.reduce((sum, w) => sum + w, 0) + minGap * (bars.length - 1)
@@ -662,9 +808,9 @@ function drawStatStrip(
   const h = 88 * scale
   const widths = items.map((item) => {
     ctx.font = `900 ${valueFont}px Inter, system-ui, sans-serif`
-    const vw = ctx.measureText(item.value).width
+    const vw = textWidth(ctx, item.value)
     ctx.font = `800 ${labelFont}px Inter, system-ui, sans-serif`
-    return Math.max(vw, ctx.measureText(item.label).width) + padX * 2
+    return Math.max(vw, textWidth(ctx, item.label)) + padX * 2
   })
   const contentW = widths.reduce((sum, w) => sum + w, 0)
   const compactW = 224 * scale
@@ -746,7 +892,7 @@ function drawChip(
   ctx.save()
   ctx.globalAlpha = alpha
   ctx.font = `800 ${Math.round(17 * scale)}px Inter, system-ui, sans-serif`
-  const w = ctx.measureText(text).width + 34 * scale
+  const w = textWidth(ctx, text) + 34 * scale
   const h = 34 * scale
   ctx.fillStyle = 'rgba(11, 15, 28, 0.78)'
   ctx.strokeStyle = color
@@ -777,7 +923,7 @@ function drawTopPill(
   ctx.font = `900 ${Math.round(scaleX * 22)}px Inter, system-ui, sans-serif`
   const padX = scaleX * 25
   const h = scaleX * 46
-  const w = ctx.measureText(text).width + padX * 2
+  const w = textWidth(ctx, text) + padX * 2
 
   ctx.fillStyle = 'rgba(11, 15, 28, 0.72)'
   ctx.strokeStyle = accent
@@ -936,27 +1082,15 @@ export function renderFrame(
     ctx.restore()
   }
 
-  const vignette = ctx.createRadialGradient(
-    width * 0.5,
-    height * 0.5,
-    width * 0.12,
-    width * 0.5,
-    height * 0.5,
-    width * 0.72,
-  )
-  vignette.addColorStop(0, 'rgba(10, 13, 26, 0.30)')
-  vignette.addColorStop(1, 'rgba(6, 8, 15, 0.78)')
-  ctx.fillStyle = vignette
-  ctx.fillRect(0, 0, width, height)
-
-  ctx.save()
+  // Vignette + dot grid never change, so they are rendered once into a cached layer and
+  // composited with a single drawImage instead of two full-screen fills per frame.
   const step = Math.max(24, Math.round(36 * sx))
-  const dotPattern = getDotGridPattern(ctx, step)
-  if (dotPattern) {
-    ctx.fillStyle = dotPattern
-    ctx.fillRect(0, 0, width, height)
+  const overlayLayer = getStaticOverlayLayer(ctx, width, height, step)
+  if (overlayLayer) {
+    ctx.drawImage(overlayLayer, 0, 0, width, height)
+  } else {
+    paintStaticOverlay(ctx, width, height, step)
   }
-  ctx.restore()
 
   drawOuterFrame(ctx, width, height, t, accentA, accentB)
 
@@ -965,7 +1099,7 @@ export function renderFrame(
     const leftCx = width * 0.215
     const cy = height * 0.36
     const avatarRadius = 142 * sx
-    const insights = profile ? getProfileInsights(profile) : null
+    const insights = profile ? getCachedProfileInsights(profile) : null
 
     drawTopPill(
       ctx,
@@ -1021,7 +1155,7 @@ export function renderFrame(
     ctx.fillStyle = accentA
     ctx.font = `800 ${Math.round(24 * sx)}px Inter, system-ui, sans-serif`
     const subline = profile
-      ? `UID #${profile.UserId}  ·  ${profile.OverallPlaycount.toLocaleString()} PLAYS`
+      ? `UID #${profile.UserId}  ·  ${formatInt(profile.OverallPlaycount)} PLAYS`
       : 'ENTER A PLAYER UID OR USERNAME'
     ctx.fillText(subline, leftCx, cy + avatarRadius + 118 * sy + yOffset)
     ctx.restore()
@@ -1040,7 +1174,7 @@ export function renderFrame(
       }
       ctx.save()
       ctx.font = `800 ${Math.round(17 * sx)}px Inter, system-ui, sans-serif`
-      const chipWidths = chips.map(([text]) => ctx.measureText(text).width + 34 * sx)
+      const chipWidths = chips.map(([text]) => textWidth(ctx, text) + 34 * sx)
       const chipGap = 12 * sx
       let chipX = leftCx - (chipWidths.reduce((a, b) => a + b, 0) + chipGap * (chips.length - 1)) * 0.5
       ctx.restore()
@@ -1090,19 +1224,19 @@ export function renderFrame(
         [
           {
             label: 'GLOBAL',
-            valueText: globalRank > 0 ? `#${globalRank.toLocaleString()}` : 'UNRANKED',
+            valueText: globalRank > 0 ? `#${formatInt(globalRank)}` : 'UNRANKED',
             fillRatio: rankNorm,
             accent: accentA,
           },
           {
             label: 'COUNTRY',
-            valueText: countryRank > 0 ? `#${countryRank.toLocaleString()}` : 'UNRANKED',
+            valueText: countryRank > 0 ? `#${formatInt(countryRank)}` : 'UNRANKED',
             fillRatio: countryNorm,
             accent: accentB,
           },
           {
             label: 'TOTAL PP',
-            valueText: Number.isFinite(overallPP) ? Math.round(overallPP).toLocaleString() : '—',
+            valueText: Number.isFinite(overallPP) ? formatInt(Math.round(overallPP)) : '—',
             fillRatio: ppNorm,
             accent: accentB,
           },
@@ -1181,8 +1315,8 @@ export function renderFrame(
     const cy = height * 0.44
     const coverRadius = 148 * sx
 
-    const moddedStats = mapData ? getModdedBeatmapStats(mapData, selectedScore?.mods) : null
-    const modsLabel = formatScoreMods(selectedScore?.mods)
+    const moddedStats = mapData ? getModdedBeatmapStatsCached(mapData, selectedScore?.mods) : null
+    const modsLabel = formatScoreModsCached(selectedScore?.mods)
     const hasMods = modsLabel !== 'NM'
 
     const stripItems: StripItem[] = []
@@ -1374,7 +1508,7 @@ export function renderFrame(
     ctx.fillStyle = accentB
     ctx.font = `800 ${Math.round(15 * sx)}px Inter, system-ui, sans-serif`
     ctx.fillText(
-      profile ? `${Number(profile.GlobalRank) > 0 ? `#${Number(profile.GlobalRank).toLocaleString()} GLOBAL` : 'UNRANKED'} · ${String(profile.Region ?? 'GLOBAL').toUpperCase()}` : 'OSU!DROID',
+      profile ? `${Number(profile.GlobalRank) > 0 ? `#${formatInt(Number(profile.GlobalRank))} GLOBAL` : 'UNRANKED'} · ${String(profile.Region ?? 'GLOBAL').toUpperCase()}` : 'OSU!DROID',
       leftX,
       leftY + 102 * sy,
     )
@@ -1414,7 +1548,7 @@ export function renderFrame(
       rightStartX + 110 * sx,
       height * 0.30,
       92 * sx,
-      displayMark(selectedScore),
+      displayMarkCached(selectedScore),
       gradeProg,
     )
 
@@ -1434,9 +1568,9 @@ export function renderFrame(
     const shownScore = Math.round(rawScore * countProg)
     ctx.fillStyle = '#ffffff'
     ctx.font = `900 ${Math.round(64 * sx)}px Inter, system-ui, sans-serif`
-    ctx.fillText(selectedScore ? shownScore.toLocaleString() : 'NO SCORE SELECTED', heroX, height * 0.235)
+    ctx.fillText(selectedScore ? formatInt(shownScore) : 'NO SCORE SELECTED', heroX, height * 0.235)
 
-    const modText = selectedScore ? `MODS: ${formatScoreMods(selectedScore.mods)}` : 'MODS: —'
+    const modText = selectedScore ? `MODS: ${formatScoreModsCached(selectedScore.mods)}` : 'MODS: —'
     ctx.fillStyle = accentA
     ctx.font = `800 ${Math.round(20 * sx)}px Inter, system-ui, sans-serif`
     ctx.fillText(modText, heroX, height * 0.32)
@@ -1456,7 +1590,7 @@ export function renderFrame(
       {
         label: 'COMBO',
         value: selectedScore?.combo != null
-          ? `${Math.round(selectedScore.combo * countProg).toLocaleString()}x${mapData?.max_combo ? ` / ${mapData.max_combo.toLocaleString()}x` : ''}`
+          ? `${formatInt(Math.round(selectedScore.combo * countProg))}x${mapData?.max_combo ? ` / ${formatInt(mapData.max_combo)}x` : ''}`
           : '—',
         accent: accentB,
       },
@@ -1530,7 +1664,7 @@ export function renderFrame(
       let valueSize = Math.round(30 * sx)
       const minSize = Math.round(19 * sx)
       ctx.font = `900 ${valueSize}px Inter, system-ui, sans-serif`
-      while (valueSize > minSize && ctx.measureText(m.value).width > cellW - 44 * sx) {
+      while (valueSize > minSize && textWidth(ctx, m.value) > cellW - 44 * sx) {
         valueSize -= 1
         ctx.font = `900 ${valueSize}px Inter, system-ui, sans-serif`
       }
