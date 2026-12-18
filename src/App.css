@@ -636,3 +636,100 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   font-size: 11px;
   letter-spacing: 0.08em;
 }
+
+/* Replay recording: optional video shown between the beatmap stats and the results. */
+.replay-source {
+  /* Not display:none: some browsers stop decoding frames of a hidden video. */
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.scene-jump-bar.has-replay {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+@media (max-width: 520px) {
+  .scene-jump-bar.has-replay {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.replay-box {
+  margin-top: 20px;
+}
+
+.replay-box input[type="file"] {
+  height: auto;
+  padding: 8px 10px;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.replay-box input[type="file"]::file-selector-button {
+  margin-right: 12px;
+  padding: 8px 14px;
+  border: 1px solid #a78bfa55;
+  border-radius: 8px;
+  background: rgba(167, 139, 250, 0.14);
+  color: var(--text-h);
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.replay-notice {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  border-radius: 9px;
+  background: rgba(251, 191, 36, 0.08);
+  color: #e8dcb8;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.replay-notice strong {
+  color: #fbbf24;
+}
+
+.replay-info {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.replay-info > div {
+  min-width: 0;
+}
+
+.replay-info strong,
+.replay-info small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.replay-info strong {
+  color: var(--text-h);
+  font-size: 13px;
+}
+
+.replay-info small {
+  margin-top: 2px;
+  color: #8b96b2;
+  font-size: 11px;
+}
+
+.material-you .replay-box input[type="file"] {
+  background: var(--panel-soft);
+}

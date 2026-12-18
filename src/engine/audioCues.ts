@@ -1,4 +1,4 @@
-import { TOTAL_DURATION } from './cinematicRenderer'
+import { getTimeline, type Timeline } from './cinematicRenderer'
 
 export interface SoundCue {
   at: number
@@ -7,10 +7,11 @@ export interface SoundCue {
   frequency?: number
 }
 
+/** Score counter window on the results slide's own clock (a replay shifts it, see Timeline). */
 export const SCORE_COUNT_START = 11.3
 export const SCORE_COUNT_END = 12.8
 
-/** Same clamped easeOutQuart used by the canvas score counter. */
+/** Same clamped easeOutQuart used by the canvas score counter. `t` is on the results clock. */
 export function scoreCountProgressAt(t: number): number {
   if (t <= SCORE_COUNT_START) return 0
   if (t >= SCORE_COUNT_END) return 1
@@ -18,7 +19,7 @@ export function scoreCountProgressAt(t: number): number {
   return 1 - Math.pow(1 - p, 4)
 }
 
-/** Exact inverse of easeOutQuart, mapping a visible progress threshold to timeline time. */
+/** Exact inverse of easeOutQuart, mapping a visible progress threshold to the results clock. */
 export function timeForScoreProgress(visualProgress: number): number {
   const p = Math.max(0, Math.min(1, visualProgress))
   return SCORE_COUNT_START + (1 - Math.pow(1 - p, 0.25)) * (SCORE_COUNT_END - SCORE_COUNT_START)
@@ -30,7 +31,7 @@ export function timeForScoreProgress(visualProgress: number): number {
  * We choose at most 18 representative displayed values, then invert those exact
  * rounding thresholds. This keeps the sound count restrained without arbitrary timing.
  */
-function buildScoreTicks(finalScore: number | null | undefined): SoundCue[] {
+function buildScoreTicks(finalScore: number | null | undefined, shift: number): SoundCue[] {
   const numericScore = Number(finalScore)
   const rawScore = Number.isFinite(numericScore) ? Math.max(0, numericScore) : 0
   if (rawScore <= 0) return []
@@ -53,7 +54,7 @@ function buildScoreTicks(finalScore: number | null | undefined): SoundCue[] {
     previousValues.add(displayed)
     lastDisplayed = displayed
     cues.push({
-      at,
+      at: at + shift,
       kind: 'scoreTick',
       intensity: 0.48 + (i / tickCount) * 0.42,
       frequency: 760 + (i / tickCount) * 520,
@@ -62,12 +63,14 @@ function buildScoreTicks(finalScore: number | null | undefined): SoundCue[] {
   return cues
 }
 
-export function buildTimelineCues(finalScore: number | null | undefined): SoundCue[] {
+export function buildTimelineCues(finalScore: number | null | undefined, timeline: Timeline = getTimeline()): SoundCue[] {
+  // Results-slide cues are written on the slide's own clock and moved to where it really plays.
+  const shift = timeline.resultsShift
   const cues: SoundCue[] = [
     // Scene transitions.
     { at: 0.12, kind: 'transition', intensity: 0.66, frequency: 740 },
     { at: 4.75, kind: 'transition', intensity: 0.78, frequency: 680 },
-    { at: 10.72, kind: 'transition', intensity: 0.82, frequency: 590 },
+    { at: 10.72 + shift, kind: 'transition', intensity: 0.82, frequency: 590 },
 
     // Player scene: four ranking/performance bars start at staggered visual thresholds.
     ...Array.from({ length: 4 }, (_, i) => ({
@@ -90,20 +93,25 @@ export function buildTimelineCues(finalScore: number | null | undefined): SoundC
     })),
 
     // Results scene: grade, headline, score and eight metric cards.
-    { at: 11.12, kind: 'gradeReveal', intensity: 0.76, frequency: 660 },
-    { at: 11.27, kind: 'statTick', intensity: 0.40, frequency: 880 },
+    { at: 11.12 + shift, kind: 'gradeReveal', intensity: 0.76, frequency: 660 },
+    { at: 11.27 + shift, kind: 'statTick', intensity: 0.40, frequency: 880 },
     ...Array.from({ length: 8 }, (_, i) => ({
-      at: 11.48 + i * 0.14,
+      at: 11.48 + i * 0.14 + shift,
       kind: 'statTick' as const,
       intensity: 0.34 + (i / 7) * 0.22,
       frequency: 790 + (i % 4) * 48,
     })),
-    ...buildScoreTicks(finalScore),
-    { at: SCORE_COUNT_END, kind: 'scoreFinal', intensity: 0.82, frequency: 1120 },
+    ...buildScoreTicks(finalScore, shift),
+    { at: SCORE_COUNT_END + shift, kind: 'scoreFinal', intensity: 0.82, frequency: 1120 },
   ]
 
+  // The recording opens out of the beatmap stats with its own transition sound.
+  if (timeline.hasReplay) {
+    cues.push({ at: timeline.replayStart + 0.05, kind: 'transition', intensity: 0.8, frequency: 560 })
+  }
+
   return cues
-    .filter((cue) => Number.isFinite(cue.at) && cue.at >= 0 && cue.at <= TOTAL_DURATION)
+    .filter((cue) => Number.isFinite(cue.at) && cue.at >= 0 && cue.at <= timeline.total)
     .sort((a, b) => a.at - b.at)
 }
 

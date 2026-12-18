@@ -1,4 +1,4 @@
-import { renderFrame, TOTAL_DURATION, type RenderInput } from './cinematicRenderer'
+import { getTimeline, renderFrame, type RenderInput, type ReplayInput, type Timeline } from './cinematicRenderer'
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer'
 import { buildTimelineCues, scheduleSoundCue } from './audioCues'
 
@@ -46,6 +46,8 @@ export interface ExportResult {
   /** 'exact' = every frame rendered and timestamped at the chosen FPS (WebCodecs).
    *  'realtime' = MediaRecorder fallback; real FPS depends on how fast the device renders. */
   mode: 'exact' | 'realtime'
+  /** Things the person should know about, e.g. the replay's own sound could not be read. */
+  notes: string[]
 }
 
 interface ExportAudioMix {
@@ -53,13 +55,91 @@ interface ExportAudioMix {
   start: () => number
   getCurrentTime: () => number
   close: () => Promise<void>
+  /** True when a replay was attached but its soundtrack could not be decoded. */
+  replayAudioMissing: boolean
 }
 
 const MAP_AUDIO_START = 5.35
 const MAP_AUDIO_FADE_START = 10.2
 const MAP_AUDIO_FADE_END = 10.95
+const MAP_AUDIO_VOLUME = 0.20
 
-async function createExportAudioMix(audioUrl?: string, finalScore?: number | null): Promise<ExportAudioMix | null> {
+/** The recording's own sound (music + hit sounds) is the main audio while it is on screen. */
+const REPLAY_AUDIO_VOLUME = 0.9
+const REPLAY_AUDIO_FADE_IN = 0.4
+const REPLAY_AUDIO_FADE_OUT = 0.5
+
+async function decodeAudioFrom(ctx: BaseAudioContext, url: string | undefined): Promise<AudioBuffer | null> {
+  if (!url) return null
+  try {
+    const response = await fetch(url, { mode: 'cors' })
+    if (!response.ok) return null
+    return await ctx.decodeAudioData(await response.arrayBuffer())
+  } catch {
+    return null
+  }
+}
+
+function createCompressor(ctx: BaseAudioContext): DynamicsCompressorNode {
+  const compressor = ctx.createDynamicsCompressor()
+  compressor.threshold.value = -18
+  compressor.knee.value = 16
+  compressor.ratio.value = 3.5
+  compressor.attack.value = 0.006
+  compressor.release.value = 0.18
+  return compressor
+}
+
+/** Beatmap preview song under the beatmap stats; `origin` is where timeline 0 sits on the context clock. */
+function scheduleSongClip(ctx: BaseAudioContext, destination: AudioNode, songBuffer: AudioBuffer, origin: number) {
+  // Past its fade-out the song is silent, so there is no need to keep it playing through a long replay.
+  const clipDuration = Math.max(0, Math.min(songBuffer.duration, MAP_AUDIO_FADE_END - MAP_AUDIO_START + 0.05))
+  if (clipDuration <= 0) return
+  const source = ctx.createBufferSource()
+  const volume = ctx.createGain()
+  const clipStart = origin + MAP_AUDIO_START
+  const clipEnd = clipStart + clipDuration
+  const fadeStart = origin + MAP_AUDIO_FADE_START
+  source.buffer = songBuffer
+  volume.gain.setValueAtTime(0.0001, clipStart)
+  volume.gain.linearRampToValueAtTime(MAP_AUDIO_VOLUME, clipStart + Math.min(0.45, clipDuration * 0.5))
+  if (clipEnd > fadeStart) {
+    const fadeEnd = Math.min(clipEnd, origin + MAP_AUDIO_FADE_END)
+    if (fadeEnd > fadeStart) {
+      volume.gain.setValueAtTime(MAP_AUDIO_VOLUME, Math.max(clipStart + 0.46, fadeStart))
+      volume.gain.linearRampToValueAtTime(0.0001, fadeEnd)
+    }
+  }
+  source.connect(volume)
+  volume.connect(destination)
+  source.start(clipStart, 0, clipDuration)
+}
+
+/** The soundtrack of the recording, from the moment the card opens to its last frame. */
+function scheduleReplayClip(ctx: BaseAudioContext, destination: AudioNode, replayBuffer: AudioBuffer, origin: number, timeline: Timeline) {
+  const clipDuration = Math.min(replayBuffer.duration, timeline.replayEnd - timeline.replayStart)
+  if (clipDuration <= 0) return
+  const source = ctx.createBufferSource()
+  const volume = ctx.createGain()
+  const clipStart = origin + timeline.replayStart
+  const clipEnd = clipStart + clipDuration
+  const fadeOutStart = Math.max(clipStart + REPLAY_AUDIO_FADE_IN, clipEnd - REPLAY_AUDIO_FADE_OUT)
+  source.buffer = replayBuffer
+  volume.gain.setValueAtTime(0.0001, clipStart)
+  volume.gain.linearRampToValueAtTime(REPLAY_AUDIO_VOLUME, clipStart + Math.min(REPLAY_AUDIO_FADE_IN, clipDuration * 0.5))
+  volume.gain.setValueAtTime(REPLAY_AUDIO_VOLUME, fadeOutStart)
+  volume.gain.linearRampToValueAtTime(0.0001, clipEnd)
+  source.connect(volume)
+  volume.connect(destination)
+  source.start(clipStart, 0, clipDuration)
+}
+
+async function createExportAudioMix(
+  audioUrl: string | undefined,
+  finalScore: number | null | undefined,
+  timeline: Timeline,
+  replayUrl: string | undefined,
+): Promise<ExportAudioMix | null> {
   if (typeof window.AudioContext === 'undefined') return null
 
   let audioContext: AudioContext
@@ -71,55 +151,21 @@ async function createExportAudioMix(audioUrl?: string, finalScore?: number | nul
   }
 
   const destination = audioContext.createMediaStreamDestination()
-  const compressor = audioContext.createDynamicsCompressor()
-  compressor.threshold.value = -18
-  compressor.knee.value = 16
-  compressor.ratio.value = 3.5
-  compressor.attack.value = 0.006
-  compressor.release.value = 0.18
+  const compressor = createCompressor(audioContext)
   const master = audioContext.createGain()
   master.gain.value = 1.0
   compressor.connect(master)
   master.connect(destination)
 
-  let songBuffer: AudioBuffer | null = null
-  if (audioUrl) {
-    try {
-      const response = await fetch(audioUrl, { mode: 'cors' })
-      if (response.ok) songBuffer = await audioContext.decodeAudioData(await response.arrayBuffer())
-    } catch {
-      // The synthesized cues remain available when the preview host blocks CORS audio.
-    }
-  }
+  // The synthesized cues remain available when the preview host blocks CORS audio.
+  const songBuffer = await decodeAudioFrom(audioContext, audioUrl)
+  const replayBuffer = timeline.hasReplay ? await decodeAudioFrom(audioContext, replayUrl) : null
 
-  const cues = buildTimelineCues(finalScore)
+  const cues = buildTimelineCues(finalScore, timeline)
   const start = () => {
     const origin = audioContext.currentTime + 0.08
-
-    if (songBuffer) {
-      const source = audioContext.createBufferSource()
-      const volume = audioContext.createGain()
-      const clipDuration = Math.max(0, Math.min(songBuffer.duration, TOTAL_DURATION - MAP_AUDIO_START))
-      if (clipDuration > 0) {
-        const clipStart = origin + MAP_AUDIO_START
-        const clipEnd = clipStart + clipDuration
-        const fadeStart = origin + MAP_AUDIO_FADE_START
-        source.buffer = songBuffer
-        volume.gain.setValueAtTime(0.0001, clipStart)
-        volume.gain.linearRampToValueAtTime(0.20, clipStart + Math.min(0.45, clipDuration * 0.5))
-        if (clipEnd > fadeStart) {
-          const fadeEnd = Math.min(clipEnd, origin + MAP_AUDIO_FADE_END)
-          if (fadeEnd > fadeStart) {
-            volume.gain.setValueAtTime(0.20, Math.max(clipStart + 0.46, fadeStart))
-            volume.gain.linearRampToValueAtTime(0.0001, fadeEnd)
-          }
-        }
-        source.connect(volume)
-        volume.connect(compressor)
-        source.start(clipStart, 0, clipDuration)
-      }
-    }
-
+    if (songBuffer) scheduleSongClip(audioContext, compressor, songBuffer, origin)
+    if (replayBuffer) scheduleReplayClip(audioContext, compressor, replayBuffer, origin, timeline)
     for (const cue of cues) scheduleSoundCue(audioContext, compressor, cue, origin + cue.at)
     return origin
   }
@@ -132,6 +178,7 @@ async function createExportAudioMix(audioUrl?: string, finalScore?: number | nul
       destination.stream.getTracks().forEach((track) => track.stop())
       if (audioContext.state !== 'closed') await audioContext.close()
     },
+    replayAudioMissing: timeline.hasReplay && Boolean(replayUrl) && !replayBuffer,
   }
 }
 
@@ -264,6 +311,58 @@ async function addWebmDuration(blob: Blob, durationSeconds: number): Promise<Blo
   return new Blob([output], { type: blob.type || 'video/webm' })
 }
 
+/**
+ * Moves the recording to `time` and resolves once that frame can be painted. The timeout only
+ * protects against a browser that never fires `seeked`; it is not part of the normal path.
+ */
+function seekVideoTo(video: HTMLVideoElement, time: number, timeoutMs = 5000): Promise<void> {
+  return new Promise((resolve) => {
+    if (video.readyState >= 2 && Math.abs(video.currentTime - time) < 0.0005) {
+      resolve()
+      return
+    }
+    let timer = 0
+    const done = () => {
+      window.clearTimeout(timer)
+      video.removeEventListener('seeked', done)
+      resolve()
+    }
+    timer = window.setTimeout(done, timeoutMs)
+    video.addEventListener('seeked', done)
+    video.currentTime = time
+  })
+}
+
+/** Offline export: puts the recording on the exact frame that belongs to timeline time `t`. */
+async function prepareReplayFrame(replay: ReplayInput | null | undefined, timeline: Timeline, t: number): Promise<void> {
+  const video = replay?.video
+  if (!replay || !video || !timeline.hasReplay) return
+  // Outside the window where the recording is visible there is nothing to decode.
+  if (t < timeline.replayStart - 0.05 || t > timeline.replayEnd + 0.4) return
+  const length = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : replay.duration
+  const target = Math.min(Math.max(0, t - timeline.replayStart), Math.max(0, length - 0.001))
+  await seekVideoTo(video, target)
+}
+
+/** Real-time fallback: the recording plays on its own clock and is nudged back when it drifts. */
+function syncReplayRealtime(replay: ReplayInput | null | undefined, timeline: Timeline, t: number): void {
+  const video = replay?.video
+  if (!replay || !video || !timeline.hasReplay) return
+  const target = t - timeline.replayStart
+  if (target < 0 || target >= replay.duration) {
+    if (!video.paused) video.pause()
+    if (target < 0 && video.currentTime > 0.05) video.currentTime = 0
+    return
+  }
+  video.muted = true
+  if (video.paused) {
+    video.currentTime = target
+    void video.play().catch(() => undefined)
+  } else if (Math.abs(video.currentTime - target) > 0.3) {
+    video.currentTime = target
+  }
+}
+
 async function exportRealtime(
   input: RenderInput,
   preset: ExportPreset,
@@ -287,7 +386,8 @@ async function exportRealtime(
     videoTrack = stream.getVideoTracks()[0] as CanvasCaptureMediaStreamTrack | undefined
   }
 
-  const audioMix = await createExportAudioMix(input.audioUrl, input.selectedScore?.score)
+  const timeline = getTimeline(input.replay?.duration)
+  const audioMix = await createExportAudioMix(input.audioUrl, input.selectedScore?.score, timeline, input.replay?.url)
   const recordingStream = audioMix
     ? new MediaStream([...stream.getTracks(), ...audioMix.stream.getAudioTracks()])
     : stream
@@ -302,8 +402,14 @@ async function exportRealtime(
     recorder.onerror = () => reject(new Error('Error durante la codificación de vídeo.'))
   })
 
-  const totalFrames = Math.max(1, Math.round(TOTAL_DURATION * preset.fps))
+  const totalFrames = Math.max(1, Math.round(timeline.total * preset.fps))
   const frameDuration = 1 / preset.fps
+  const replayVideo = input.replay?.video ?? null
+  if (replayVideo) {
+    // The soundtrack is mixed separately, so the element itself stays silent.
+    replayVideo.pause()
+    replayVideo.muted = true
+  }
   // A single finalized recording avoids fragmented MP4/WebM chunks whose
   // duration metadata can be misread by messaging apps such as WhatsApp.
   recorder.start()
@@ -335,7 +441,8 @@ async function exportRealtime(
       const newestDueFrame = Math.min(totalFrames - 1, Math.floor(now / frameDuration))
       if (newestDueFrame > frame) frame = newestDueFrame
 
-      const visualTime = Math.min(TOTAL_DURATION - frameDuration, Math.max(target, now))
+      const visualTime = Math.min(timeline.total - frameDuration, Math.max(target, now))
+      syncReplayRealtime(input.replay, timeline, visualTime)
       renderFrame(ctx, input, visualTime, preset.width, preset.height)
       if (videoTrack?.requestFrame) videoTrack.requestFrame()
       frame++
@@ -346,7 +453,7 @@ async function exportRealtime(
     // quarter-second gives MediaRecorder time to timestamp and flush the last
     // frame/audio packet; it prevents high-FPS exports ending on an early
     // cluster boundary in some browsers.
-    const minimumEnd = TOTAL_DURATION + 0.25
+    const minimumEnd = timeline.total + 0.25
     let tail = minimumEnd - elapsed()
     while (tail > 0.002) {
       await wait(Math.min(25, Math.max(1, tail * 1000)))
@@ -354,12 +461,14 @@ async function exportRealtime(
       tail = minimumEnd - elapsed()
     }
   } catch (error) {
+    replayVideo?.pause()
     if (recorder.state !== 'inactive') recorder.stop()
     await stopped
     recordingStream.getTracks().forEach((track) => track.stop())
     await audioMix?.close()
     throw error
   } finally {
+    replayVideo?.pause()
     if (recorder.state !== 'inactive') recorder.stop()
   }
 
@@ -371,9 +480,11 @@ async function exportRealtime(
   const finalType = mimeType || (extension === 'mp4' ? 'video/mp4' : 'video/webm')
   const recordedBlob = new Blob(chunks, { type: finalType })
   const finalizedBlob = extension === 'webm'
-    ? await addWebmDuration(recordedBlob, TOTAL_DURATION)
+    ? await addWebmDuration(recordedBlob, timeline.total)
     : recordedBlob
-  return { blob: finalizedBlob, extension, mimeType: finalType, mode: 'realtime' }
+  const notes: string[] = []
+  if (audioMix?.replayAudioMissing) notes.push(REPLAY_AUDIO_NOTE)
+  return { blob: finalizedBlob, extension, mimeType: finalType, mode: 'realtime', notes }
 }
 
 
@@ -389,6 +500,8 @@ async function exportRealtime(
 // ---------------------------------------------------------------------------
 
 const AUDIO_SAMPLE_RATE = 48_000
+
+const REPLAY_AUDIO_NOTE = 'No se pudo leer el audio del replay en este navegador, así que esa parte del vídeo sale sin su sonido original. Prueba con un MP4 (H.264 + AAC).'
 
 // [codec string, max macroblocks/s, max macroblocks/frame] for H.264 High profile.
 const AVC_LEVELS: Array<[string, number, number]> = [
@@ -449,55 +562,35 @@ async function pickAudioConfig(): Promise<{ config: AudioEncoderConfig; muxCodec
   return null
 }
 
-/** Renders the whole soundtrack (song + cues) faster than real time. */
-async function renderOfflineAudio(audioUrl: string | undefined, finalScore: number | null | undefined): Promise<AudioBuffer> {
-  const length = Math.ceil(TOTAL_DURATION * AUDIO_SAMPLE_RATE)
+/** Renders the whole soundtrack (song + replay sound + cues) faster than real time. */
+async function renderOfflineAudio(
+  audioUrl: string | undefined,
+  finalScore: number | null | undefined,
+  timeline: Timeline,
+  replayUrl: string | undefined,
+): Promise<{ buffer: AudioBuffer; replayAudioMissing: boolean }> {
+  const length = Math.ceil(timeline.total * AUDIO_SAMPLE_RATE)
   const ctx = new OfflineAudioContext(2, length, AUDIO_SAMPLE_RATE)
 
-  const compressor = ctx.createDynamicsCompressor()
-  compressor.threshold.value = -18
-  compressor.knee.value = 16
-  compressor.ratio.value = 3.5
-  compressor.attack.value = 0.006
-  compressor.release.value = 0.18
+  const compressor = createCompressor(ctx)
   const master = ctx.createGain()
   master.gain.value = 1.0
   compressor.connect(master)
   master.connect(ctx.destination)
 
-  if (audioUrl) {
-    try {
-      const response = await fetch(audioUrl, { mode: 'cors' })
-      if (response.ok) {
-        const songBuffer = await ctx.decodeAudioData(await response.arrayBuffer())
-        const clipDuration = Math.max(0, Math.min(songBuffer.duration, TOTAL_DURATION - MAP_AUDIO_START))
-        if (clipDuration > 0) {
-          const source = ctx.createBufferSource()
-          const volume = ctx.createGain()
-          source.buffer = songBuffer
-          const clipStart = MAP_AUDIO_START
-          const clipEnd = clipStart + clipDuration
-          volume.gain.setValueAtTime(0.0001, clipStart)
-          volume.gain.linearRampToValueAtTime(0.20, clipStart + Math.min(0.45, clipDuration * 0.5))
-          if (clipEnd > MAP_AUDIO_FADE_START) {
-            const fadeEnd = Math.min(clipEnd, MAP_AUDIO_FADE_END)
-            if (fadeEnd > MAP_AUDIO_FADE_START) {
-              volume.gain.setValueAtTime(0.20, Math.max(clipStart + 0.46, MAP_AUDIO_FADE_START))
-              volume.gain.linearRampToValueAtTime(0.0001, fadeEnd)
-            }
-          }
-          source.connect(volume)
-          volume.connect(compressor)
-          source.start(clipStart, 0, clipDuration)
-        }
-      }
-    } catch {
-      // The synthesized cues remain available when the host blocks CORS audio.
-    }
+  // The synthesized cues remain available when the host blocks CORS audio.
+  const songBuffer = await decodeAudioFrom(ctx, audioUrl)
+  if (songBuffer) scheduleSongClip(ctx, compressor, songBuffer, 0)
+
+  let replayAudioMissing = false
+  if (timeline.hasReplay) {
+    const replayBuffer = await decodeAudioFrom(ctx, replayUrl)
+    if (replayBuffer) scheduleReplayClip(ctx, compressor, replayBuffer, 0, timeline)
+    else replayAudioMissing = Boolean(replayUrl)
   }
 
-  for (const cue of buildTimelineCues(finalScore)) scheduleSoundCue(ctx, compressor, cue, cue.at)
-  return ctx.startRendering()
+  for (const cue of buildTimelineCues(finalScore, timeline)) scheduleSoundCue(ctx, compressor, cue, cue.at)
+  return { buffer: await ctx.startRendering(), replayAudioMissing }
 }
 
 async function exportExact(
@@ -515,6 +608,10 @@ async function exportExact(
   const video = await pickVideoConfig(preset)
   const audio = await pickAudioConfig()
   if (!video || !audio) return null
+
+  const timeline = getTimeline(input.replay?.duration)
+  const replayVideo = input.replay?.video ?? null
+  const notes: string[] = []
 
   const canvas = document.createElement('canvas')
   canvas.width = preset.width
@@ -555,7 +652,9 @@ async function exportExact(
   try {
     // 1) Audio: rendered offline, then encoded in small chunks.
     onProgress(0)
-    const audioBuffer = await renderOfflineAudio(input.audioUrl, input.selectedScore?.score)
+    const rendered = await renderOfflineAudio(input.audioUrl, input.selectedScore?.score, timeline, input.replay?.url)
+    const audioBuffer = rendered.buffer
+    if (rendered.replayAudioMissing) notes.push(REPLAY_AUDIO_NOTE)
     checkAbort()
     const channels = [audioBuffer.getChannelData(0), audioBuffer.getChannelData(audioBuffer.numberOfChannels > 1 ? 1 : 0)]
     const chunkFrames = 4800
@@ -577,12 +676,20 @@ async function exportExact(
     }
 
     // 2) Video: frame N is always drawn at t = N / fps, whatever the render speed.
-    const totalFrames = Math.max(1, Math.round(TOTAL_DURATION * preset.fps))
+    const totalFrames = Math.max(1, Math.round(timeline.total * preset.fps))
     const frameDurationUs = 1_000_000 / preset.fps
     let lastYield = performance.now()
+    if (replayVideo) {
+      // The soundtrack is mixed separately; the element is only a source of frames here.
+      replayVideo.pause()
+      replayVideo.muted = true
+    }
     for (let frame = 0; frame < totalFrames; frame++) {
       checkAbort()
-      renderFrame(ctx, input, frame / preset.fps, preset.width, preset.height)
+      const frameTime = frame / preset.fps
+      await prepareReplayFrame(input.replay, timeline, frameTime)
+      checkAbort()
+      renderFrame(ctx, input, frameTime, preset.width, preset.height)
 
       const videoFrame = new VideoFrame(canvas, {
         timestamp: Math.round(frame * frameDurationUs),
@@ -625,6 +732,7 @@ async function exportExact(
     extension: 'mp4',
     mimeType: 'video/mp4',
     mode: 'exact',
+    notes,
   }
 }
 

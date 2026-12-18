@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type SyntheticEvent } from 'react'
 import './App.css'
 import { getModsForScore, getProfile, getScores, scorePageHasMore, type DroidProfile, type OsuDroidScore } from './api/osudroid'
 import { BeatmapLibrary } from './BeatmapLibrary'
 import { getExactBeatmap, type HinaiBeatmapLookup } from './api/hinai'
 import {
+  BASE_DURATION,
   createBlurredTexture,
+  getTimeline,
+  REPLAY_START,
   renderFrame,
-  TOTAL_DURATION,
+  type ReplayInput,
   type RenderTextures,
 } from './engine/cinematicRenderer'
 import { EXPORT_PRESETS, EXPORT_RESOLUTIONS, EXPORT_FRAME_RATES, exportIntroVideo, type ExportPreset } from './engine/videoExporter'
@@ -47,6 +50,47 @@ const PREVIEW_QUALITIES = [
 
 type PreviewQualityId = (typeof PREVIEW_QUALITIES)[number]['id']
 
+/** Volume of the recording's own sound in the preview (the export uses the same level). */
+const REPLAY_PREVIEW_VOLUME = 0.9
+/** Longer recordings still work, but they take a long time to export and use a lot of memory. */
+const REPLAY_LONG_WARNING_SECONDS = 180
+
+interface ReplayMeta {
+  name: string
+  /** null while the browser is still reading the file. */
+  duration: number | null
+  width: number
+  height: number
+}
+
+/**
+ * Screen recordings written by MediaRecorder often have no duration in their header
+ * (it reads as Infinity). Seeking far past the end makes the browser measure the real one.
+ */
+function measureUnknownDuration(video: HTMLVideoElement): Promise<number> {
+  return new Promise((resolve) => {
+    let timer = 0
+    const finish = () => {
+      window.clearTimeout(timer)
+      video.removeEventListener('timeupdate', onUpdate)
+      const duration = video.duration
+      video.currentTime = 0
+      resolve(duration)
+    }
+    const onUpdate = () => {
+      if (Number.isFinite(video.duration)) finish()
+    }
+    timer = window.setTimeout(finish, 4000)
+    video.addEventListener('timeupdate', onUpdate)
+    video.currentTime = 1e101
+  })
+}
+
+function formatReplaySeconds(seconds: number): string {
+  const total = Math.round(seconds)
+  return total >= 60 ? `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')} min` : `${total} s`
+}
+
 function App() {
   const [player, setPlayer] = useState('')
   const [beatmap, setBeatmap] = useState('')
@@ -81,8 +125,20 @@ function App() {
   const [assetsVersion, setAssetsVersion] = useState(0)
   const [previewQuality, setPreviewQuality] = useState<PreviewQualityId>('balanced')
   const previewSize = PREVIEW_QUALITIES.find((quality) => quality.id === previewQuality) ?? PREVIEW_QUALITIES[1]
+  const [replayUrl, setReplayUrl] = useState<string | null>(null)
+  const [replayMeta, setReplayMeta] = useState<ReplayMeta | null>(null)
+  const [replayError, setReplayError] = useState('')
+  // Bumped when the recording shows a new frame while the preview is paused, to repaint the canvas.
+  const [frameTick, setFrameTick] = useState(0)
+  const replayDuration = replayMeta?.duration ?? null
+  // 18 s without a replay; with one, the recording is inserted before the results.
+  const timeline = useMemo(() => getTimeline(replayDuration), [replayDuration])
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const replayVideoRef = useRef<HTMLVideoElement | null>(null)
+  const timelineRef = useRef(timeline)
+  const playingRef = useRef(true)
+  const exportingRef = useRef(false)
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const audioContextRef = useRef<AudioContext | null>(null)
   const texturesRef = useRef<RenderTextures>({
@@ -99,6 +155,24 @@ function App() {
   const [downloadLink, setDownloadLink] = useState<{ url: string; name: string } | null>(null)
   const mapRequestRef = useRef(0)
   const profileRequestRef = useRef(0)
+
+  useEffect(() => {
+    timelineRef.current = timeline
+  }, [timeline])
+
+  useEffect(() => {
+    playingRef.current = playing
+  }, [playing])
+
+  useEffect(() => () => {
+    if (replayUrl) URL.revokeObjectURL(replayUrl)
+  }, [replayUrl])
+
+  const getReplayInput = useCallback((): ReplayInput | null => {
+    const video = replayVideoRef.current
+    if (!video || !replayUrl || !replayDuration) return null
+    return { video, duration: replayDuration, url: replayUrl }
+  }, [replayUrl, replayDuration])
 
   useEffect(() => {
     let cancelled = false
@@ -208,6 +282,7 @@ function App() {
           accentPrimary,
           accentSecondary,
           materialYou,
+          replay: getReplayInput(),
         },
         timeRef.current,
         canvas.width,
@@ -219,7 +294,7 @@ function App() {
       const dt = Math.min(0.05, (now - lastTs) / 1000)
       lastTs = now
       if (playing && !exporting) {
-        timeRef.current = (timeRef.current + dt) % TOTAL_DURATION
+        timeRef.current = (timeRef.current + dt) % timeline.total
         if (now - lastUiSync > 240) {
           lastUiSync = now
           setTimelineTime(timeRef.current)
@@ -236,7 +311,7 @@ function App() {
     return () => {
       if (rafId) cancelAnimationFrame(rafId)
     }
-  }, [playing, exporting, profile, selectedScore, mapData, beatmap, accentPrimary, accentSecondary, materialYou, assetsVersion, previewQuality])
+  }, [playing, exporting, profile, selectedScore, mapData, beatmap, accentPrimary, accentSecondary, materialYou, assetsVersion, previewQuality, timeline, getReplayInput, frameTick])
 
   useEffect(() => {
     if (playing || exporting) return
@@ -254,15 +329,16 @@ function App() {
         accentPrimary,
         accentSecondary,
         materialYou,
+        replay: getReplayInput(),
       },
       timeRef.current,
       canvas.width,
       canvas.height,
     )
-  }, [timelineTime, playing, exporting, profile, selectedScore, mapData, beatmap, accentPrimary, accentSecondary, materialYou, assetsVersion, previewQuality])
+  }, [timelineTime, playing, exporting, profile, selectedScore, mapData, beatmap, accentPrimary, accentSecondary, materialYou, assetsVersion, previewQuality, getReplayInput, frameTick])
 
-  const seekTo = useCallback((seconds: number) => {
-    const clamped = Math.max(0, Math.min(TOTAL_DURATION - 0.01, seconds))
+  const seekTo = useCallback((seconds: number, total = timelineRef.current.total) => {
+    const clamped = Math.max(0, Math.min(total - 0.01, seconds))
     timeRef.current = clamped
     setTimelineTime(clamped)
   }, [])
@@ -275,7 +351,8 @@ function App() {
     setMapError('')
     setMapLoading(true)
     if (jumpToResults) {
-      seekTo(11.1)
+      // The results slide sits at the very end when a replay is attached.
+      seekTo(11.1 + timelineRef.current.resultsShift)
     }
 
     // score-search does not include mods: fetch them from the leaderboard in parallel with the map.
@@ -420,8 +497,57 @@ function App() {
   const selectMapHash = useCallback((hash: string) => setSelectedMapHash(hash), [])
   const pickScore = useCallback((score: OsuDroidScore) => { void handleSelectScore(score, true) }, [handleSelectScore])
 
+  function handleReplayFile(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    // Allow picking the same file again after removing it.
+    event.target.value = ''
+    if (!file) return
+    if (!file.type.startsWith('video/') && !/\.(mp4|m4v|mov|webm|mkv)$/i.test(file.name)) {
+      setReplayError('Ese archivo no parece un vídeo. Usa un MP4 o WebM con la grabación de tu replay.')
+      return
+    }
+    setReplayError('')
+    setReplayMeta({ name: file.name, duration: null, width: 0, height: 0 })
+    setReplayUrl(URL.createObjectURL(file))
+  }
+
+  function discardReplay() {
+    const video = replayVideoRef.current
+    if (video) {
+      video.pause()
+      video.removeAttribute('src')
+      video.load()
+    }
+    setReplayUrl(null)
+    setReplayMeta(null)
+    setReplayError('')
+    // The intro is shorter again: do not leave the playhead past its end.
+    if (timeRef.current >= BASE_DURATION) seekTo(0, BASE_DURATION)
+  }
+
+  async function handleReplayMetadata(event: SyntheticEvent<HTMLVideoElement>) {
+    const video = event.currentTarget
+    let duration = video.duration
+    if (!Number.isFinite(duration)) duration = await measureUnknownDuration(video)
+    if (!Number.isFinite(duration) || duration < 1) {
+      setReplayError('No se pudo leer la duración del vídeo (o dura menos de 1 s). Prueba con otro archivo.')
+      discardReplay()
+      return
+    }
+    setReplayMeta((current) => current && { ...current, duration, width: video.videoWidth, height: video.videoHeight })
+    // Show the new transition right away: start just before the recording opens.
+    seekTo(REPLAY_START - 1.5, getTimeline(duration).total)
+    setPlaying(true)
+  }
+
+  function handleReplayError() {
+    setReplayError('No se pudo leer el vídeo: el formato o el códec no es compatible con este navegador. Prueba con un MP4 (H.264).')
+    discardReplay()
+  }
+
   async function handleExportVideo() {
     if (exporting) return
+    exportingRef.current = true
     setExporting(true)
     setExportProgress(0)
     setExportMessage('')
@@ -442,6 +568,7 @@ function App() {
           accentSecondary,
           materialYou,
           audioUrl,
+          replay: getReplayInput(),
         },
         preset,
         (ratio) => setExportProgress(ratio),
@@ -459,16 +586,18 @@ function App() {
       a.remove()
       downloadUrlRef.current = url
       setDownloadLink({ url, name: fileName })
-      setExportMessage(
-        result.mode === 'exact'
-          ? `Vídeo exportado (${result.extension.toUpperCase()} · ${preset.width}×${preset.height} · ${preset.fps} FPS reales).`
-          : `Vídeo exportado (${result.extension.toUpperCase()} · ${preset.width}×${preset.height}). Este navegador no soporta la exportación exacta (WebCodecs), así que se grabó en tiempo real y los FPS reales pueden ser menores que ${preset.fps}. Usa Chrome o Edge recientes para obtener ${preset.fps} FPS exactos.`,
-        )
+      const exportedMessage = result.mode === 'exact'
+        ? `Vídeo exportado (${result.extension.toUpperCase()} · ${preset.width}×${preset.height} · ${preset.fps} FPS reales).`
+        : `Vídeo exportado (${result.extension.toUpperCase()} · ${preset.width}×${preset.height}). Este navegador no soporta la exportación exacta (WebCodecs), así que se grabó en tiempo real y los FPS reales pueden ser menores que ${preset.fps}. Usa Chrome o Edge recientes para obtener ${preset.fps} FPS exactos.`
+      setExportMessage([exportedMessage, ...result.notes].join(' '))
     } catch (err) {
       setExportMessage(err instanceof Error ? err.message : 'No se pudo exportar el vídeo.')
     } finally {
+      exportingRef.current = false
       setExporting(false)
       exportAbortRef.current = null
+      // The export moved the recording around; repaint the preview from its current position.
+      setFrameTick((tick) => tick + 1)
     }
   }
 
@@ -513,7 +642,7 @@ function App() {
 
     const syncAudio = (now: number) => {
       const t = timeRef.current
-      if (t < mapStart || t >= TOTAL_DURATION) {
+      if (t < mapStart || t >= fadeEnd) {
         audio.pause()
       } else {
         const target = Math.max(0, t - mapStart)
@@ -550,7 +679,7 @@ function App() {
     const audioContext = audioContextRef.current
     if (!audioEnabled || !playing || !audioContext) return
 
-    const cues = buildTimelineCues(selectedScore?.score)
+    const cues = buildTimelineCues(selectedScore?.score, timeline)
     const compressor = audioContext.createDynamicsCompressor()
     compressor.threshold.value = -18
     compressor.knee.value = 16
@@ -606,7 +735,54 @@ function App() {
       try { compressor.disconnect() } catch { /* already disconnected */ }
       try { cueBus.disconnect() } catch { /* already disconnected */ }
     }
-  }, [audioEnabled, playing, selectedScore])
+  }, [audioEnabled, playing, selectedScore, timeline])
+
+  // Paused: keep the recording parked on the frame that belongs to the playhead (scrubbing included).
+  useEffect(() => {
+    const video = replayVideoRef.current
+    if (!video || !replayUrl || !replayDuration || playing || exporting) return
+    video.pause()
+    const target = Math.min(Math.max(0, timelineTime - timeline.replayStart), Math.max(0, replayDuration - 0.05))
+    if (Math.abs(video.currentTime - target) > 0.001) video.currentTime = target
+  }, [playing, exporting, timelineTime, timeline, replayUrl, replayDuration])
+
+  // Playing: the recording runs on its own clock and is pulled back when it drifts from the timeline.
+  useEffect(() => {
+    const video = replayVideoRef.current
+    if (!video || !replayUrl || !replayDuration || !playing || exporting) return
+    const { replayStart } = timeline
+    let rafId = 0
+
+    const sync = () => {
+      const target = timeRef.current - replayStart
+      if (target < 0 || target >= replayDuration) {
+        if (!video.paused) video.pause()
+        // Rest on the first frame before the replay opens and on the last one after it.
+        const rest = target < 0 ? 0 : Math.max(0, replayDuration - 0.05)
+        if (!video.seeking && Math.abs(video.currentTime - rest) > 0.05) video.currentTime = rest
+      } else {
+        const fade = Math.min(1, target / 0.4, (replayDuration - target) / 0.5)
+        video.muted = !audioEnabled
+        video.volume = REPLAY_PREVIEW_VOLUME * Math.max(0, fade)
+        if (video.paused) {
+          void video.play().catch(() => {
+            // The browser refused sound-on playback: keep the picture moving without it.
+            video.muted = true
+            void video.play().catch(() => undefined)
+          })
+        } else if (!video.seeking && Math.abs(video.currentTime - target) > 0.35) {
+          video.currentTime = target
+        }
+      }
+      rafId = requestAnimationFrame(sync)
+    }
+
+    rafId = requestAnimationFrame(sync)
+    return () => {
+      cancelAnimationFrame(rafId)
+      video.pause()
+    }
+  }, [playing, exporting, audioEnabled, timeline, replayUrl, replayDuration])
 
   async function toggleAudio() {
     if (audioEnabled) {
@@ -627,7 +803,15 @@ function App() {
     setAudioEnabled(true)
   }
 
-  const activeStage = timelineTime < 5 ? 'PLAYER' : timelineTime < 11 ? 'BEATMAP' : 'RESULTS'
+  const resultsStart = 11 + timeline.resultsShift
+  const activeStage = timelineTime < 5
+    ? 'PLAYER'
+    : timelineTime < (timeline.hasReplay ? timeline.replayStart : 11)
+      ? 'BEATMAP'
+      : timeline.hasReplay && timelineTime < resultsStart
+        ? 'REPLAY'
+        : 'RESULTS'
+  const totalSeconds = Math.round(timeline.total)
 
   return (
     <main className={`app${materialYou ? " material-you" : ""}`}>
@@ -636,14 +820,14 @@ function App() {
           <span className="brand-icon">D</span>
           <span>Droid<span className="brand-accent">Intro</span></span>
         </a>
-        <span className="version">ENGINE · 16:9 · 18S</span>
+        <span className="version">ENGINE · 16:9 · {totalSeconds}S</span>
       </header>
 
       <section className="workspace">
         <div className="heading">
           <span className="eyebrow">OSU!DROID CINEMATIC INTRO GENERATOR</span>
           <h1>Create your <span>moment.</span></h1>
-          <p>Deterministic 18s esports sequence with real osu!droid & Hinai data.</p>
+          <p>Deterministic {totalSeconds}s esports sequence with real osu!droid & Hinai data.</p>
         </div>
 
         <div className="editor-grid">
@@ -654,7 +838,7 @@ function App() {
                 <h2>Your introduction</h2>
               </div>
               <span className="preview-status">
-                {timelineTime.toFixed(1)}s / {TOTAL_DURATION.toFixed(0)}s
+                {timelineTime.toFixed(1)}s / {timeline.total.toFixed(0)}s
               </span>
             </div>
 
@@ -667,6 +851,21 @@ function App() {
               />
             </div>
             <audio ref={audioRef} preload="auto" />
+            {/* Only a source of frames for the canvas (and of sound); it is never shown itself. */}
+            <video
+              ref={replayVideoRef}
+              className="replay-source"
+              src={replayUrl ?? undefined}
+              preload="auto"
+              playsInline
+              muted
+              onLoadedMetadata={(event) => void handleReplayMetadata(event)}
+              onLoadedData={() => setFrameTick((tick) => tick + 1)}
+              onSeeked={() => {
+                if (!playingRef.current && !exportingRef.current) setFrameTick((tick) => tick + 1)
+              }}
+              onError={handleReplayError}
+            />
 
             <div className="player-controls">
               <button
@@ -689,7 +888,7 @@ function App() {
                 type="range"
                 className="scrubber"
                 min={0}
-                max={TOTAL_DURATION - 0.05}
+                max={timeline.total - 0.05}
                 step={0.05}
                 value={timelineTime}
                 disabled={exporting}
@@ -700,7 +899,7 @@ function App() {
               />
             </div>
 
-            <div className="scene-jump-bar">
+            <div className={`scene-jump-bar${timeline.hasReplay ? ' has-replay' : ''}`}>
               <button
                 type="button"
                 className={`scene-chip ${activeStage === 'PLAYER' ? 'active' : ''}`}
@@ -715,15 +914,25 @@ function App() {
                 onClick={() => seekTo(5.8)}
                 disabled={exporting}
               >
-                02 · Beatmap (5–11s)
+                02 · Beatmap (5–{timeline.hasReplay ? Math.round(timeline.replayStart) : 11}s)
               </button>
+              {timeline.hasReplay && (
+                <button
+                  type="button"
+                  className={`scene-chip ${activeStage === 'REPLAY' ? 'active' : ''}`}
+                  onClick={() => seekTo(timeline.replayStart + 1)}
+                  disabled={exporting}
+                >
+                  03 · Replay ({Math.round(timeline.replayStart)}–{Math.round(resultsStart)}s)
+                </button>
+              )}
               <button
                 type="button"
                 className={`scene-chip ${activeStage === 'RESULTS' ? 'active' : ''}`}
-                onClick={() => seekTo(11.8)}
+                onClick={() => seekTo(11.8 + timeline.resultsShift)}
                 disabled={exporting}
               >
-                03 · Results (11–18s)
+                {timeline.hasReplay ? '04' : '03'} · Results ({Math.round(resultsStart)}–{totalSeconds}s)
               </button>
             </div>
 
@@ -844,8 +1053,49 @@ function App() {
               <span className="field-hint">Los colores se aplican a las tres escenas y al vídeo exportado.</span>
             </div>
 
+            <div className="field-group replay-box">
+              <label htmlFor="replay-file">REPLAY VIDEO (OPCIONAL)</label>
+              <input
+                id="replay-file"
+                type="file"
+                accept="video/*"
+                disabled={exporting}
+                onChange={handleReplayFile}
+              />
+              <p className="replay-notice" role="note">
+                <strong>Importante:</strong> en ningún momento debe aparecer el panel de ranking en la grabación.
+                Corta el vídeo justo antes de que se muestre: los resultados los genera DroidIntro y así la transición del replay a los resultados queda limpia.
+              </p>
+              <span className="field-hint">
+                Con replay, la intro pasa de las estadísticas del mapa al vídeo y termina con los resultados de la play.
+              </span>
+
+              {replayMeta && replayMeta.duration == null && !replayError && (
+                <span className="field-hint">Leyendo {replayMeta.name}…</span>
+              )}
+              {replayMeta && replayMeta.duration != null && (
+                <div className="replay-info">
+                  <div>
+                    <strong title={replayMeta.name}>{replayMeta.name}</strong>
+                    <small>
+                      {formatReplaySeconds(replayMeta.duration)} · {replayMeta.width}×{replayMeta.height} · la intro dura {totalSeconds} s
+                    </small>
+                  </div>
+                  <button type="button" className="control-btn" onClick={discardReplay} disabled={exporting}>
+                    Quitar
+                  </button>
+                </div>
+              )}
+              {replayMeta && replayMeta.duration != null && replayMeta.duration > REPLAY_LONG_WARNING_SECONDS && (
+                <span className="field-hint">
+                  El vídeo dura más de {Math.round(REPLAY_LONG_WARNING_SECONDS / 60)} minutos: la exportación tardará bastante y usará mucha memoria.
+                </span>
+              )}
+              {replayError && <p className="editor-error">{replayError}</p>}
+            </div>
+
             <div className="export-box">
-              <label>VIDEO EXPORT (16:9 · 18S)</label>
+              <label>VIDEO EXPORT (16:9 · {totalSeconds}S)</label>
               <label htmlFor="export-resolution">Resolución</label>
               <select
                 id="export-resolution"

@@ -16,6 +16,16 @@ export interface RenderTextures {
   beatmapBackgroundBlurred: HTMLCanvasElement | null
 }
 
+/** A gameplay recording that is shown between the beatmap stats and the results. */
+export interface ReplayInput {
+  /** The decoded recording; it is painted onto the canvas frame by frame. */
+  video: HTMLVideoElement | null
+  /** Length of the recording in seconds. */
+  duration: number
+  /** Object URL of the file; the exporter reads the recording's soundtrack from it. */
+  url?: string
+}
+
 export interface RenderInput {
   profile: DroidProfile | null
   selectedScore: OsuDroidScore | null
@@ -26,12 +36,68 @@ export interface RenderInput {
   accentSecondary?: string
   materialYou?: boolean
   audioUrl?: string
+  replay?: ReplayInput | null
 }
 
-export const TOTAL_DURATION = 18
+/** Length of the intro without a replay. With a replay use `getTimeline(duration).total`. */
+export const BASE_DURATION = 18
+export const TOTAL_DURATION = BASE_DURATION
+
+/** The beatmap scene hands over to the replay here (the same moment it starts to fade out). */
+export const REPLAY_START = 10.2
+/** Time the results scene needs, from its first frame, to be fully on screen. */
+const RESULTS_ENTER_AT = 10.72
+/** How early the results start entering, before the recording has finished. */
+const REPLAY_RESULTS_OVERLAP = 0.35
+
+export interface Timeline {
+  total: number
+  hasReplay: boolean
+  /** Replay card starts to open at this time. */
+  replayStart: number
+  /** The last frame of the recording is reached at this time. */
+  replayEnd: number
+  /** Seconds added to every results-scene timestamp (0 without a replay). */
+  resultsShift: number
+}
+
+const NO_REPLAY_TIMELINE: Timeline = {
+  total: BASE_DURATION,
+  hasReplay: false,
+  replayStart: REPLAY_START,
+  replayEnd: REPLAY_START,
+  resultsShift: 0,
+}
+
+let lastTimeline: { duration: number; value: Timeline } | null = null
+
+/**
+ * Without a replay the intro is the original fixed 18 s sequence. With one, the recording is
+ * inserted between the beatmap stats and the results, and the results slide moves to the end.
+ */
+export function getTimeline(replayDuration?: number | null): Timeline {
+  const duration = Number(replayDuration)
+  if (!Number.isFinite(duration) || duration < 0.5) return NO_REPLAY_TIMELINE
+  if (lastTimeline && lastTimeline.duration === duration) return lastTimeline.value
+  const replayEnd = REPLAY_START + duration
+  const resultsShift = replayEnd - REPLAY_RESULTS_OVERLAP - RESULTS_ENTER_AT
+  const value: Timeline = {
+    total: BASE_DURATION + resultsShift,
+    hasReplay: true,
+    replayStart: REPLAY_START,
+    replayEnd,
+    resultsShift,
+  }
+  lastTimeline = { duration, value }
+  return value
+}
 
 function clamp(v: number, min = 0, max = 1): number {
   return Math.max(min, Math.min(max, v))
+}
+
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t
 }
 
 // ─── Per-frame caches ────────────────────────────────────────────────────────
@@ -908,6 +974,276 @@ function drawChip(
   ctx.restore()
 }
 
+// ─── Beatmap ranked status (ranked, loved, graveyard, …) ─────────────────────
+
+export type MapStatus = 'ranked' | 'approved' | 'qualified' | 'loved' | 'pending' | 'wip' | 'graveyard'
+
+const MAP_STATUS_BY_NUMBER: Record<number, MapStatus> = {
+  [-2]: 'graveyard',
+  [-1]: 'wip',
+  0: 'pending',
+  1: 'ranked',
+  2: 'approved',
+  3: 'qualified',
+  4: 'loved',
+}
+
+const MAP_STATUS_STYLES: Record<MapStatus, { label: string; color: string }> = {
+  ranked: { label: 'RANKED', color: '#4ade80' },
+  approved: { label: 'APPROVED', color: '#86efac' },
+  qualified: { label: 'QUALIFIED', color: '#38bdf8' },
+  loved: { label: 'LOVED', color: '#f472b6' },
+  pending: { label: 'PENDING', color: '#fbbf24' },
+  wip: { label: 'WORK IN PROGRESS', color: '#fb923c' },
+  graveyard: { label: 'GRAVEYARD', color: '#a8a3b8' },
+}
+
+/** Accepts the textual status ("ranked", "Graveyard"…) or osu!'s numeric one (-2…4). */
+function parseMapStatus(value: unknown): MapStatus | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? MAP_STATUS_BY_NUMBER[value] ?? null : null
+  if (typeof value !== 'string') return null
+  const text = value.trim().toLowerCase().replace(/[\s_-]+/g, '')
+  if (!text) return null
+  if (/^-?\d+$/.test(text)) return MAP_STATUS_BY_NUMBER[Number(text)] ?? null
+  if (text.startsWith('grave')) return 'graveyard'
+  if (text === 'wip' || text === 'workinprogress') return 'wip'
+  if (text === 'pending') return 'pending'
+  if (text === 'ranked') return 'ranked'
+  if (text === 'approved') return 'approved'
+  if (text === 'qualified') return 'qualified'
+  if (text === 'loved') return 'loved'
+  return null
+}
+
+/** The difficulty's own status wins over the one of its set. */
+export function resolveMapStatus(mapData: HinaiBeatmapLookup): MapStatus | null {
+  return parseMapStatus(mapData.status)
+    ?? parseMapStatus(mapData.ranked)
+    ?? parseMapStatus(mapData.beatmapset?.status)
+}
+const resolveMapStatusCached = memoizeLast(resolveMapStatus)
+
+/** Draws the icon of a status inside a `size`×`size` box centred on (cx, cy). */
+function drawMapStatusIcon(
+  ctx: CanvasRenderingContext2D,
+  status: MapStatus,
+  cx: number,
+  cy: number,
+  size: number,
+  color: string,
+) {
+  const u = size / 2
+  ctx.save()
+  ctx.translate(cx, cy)
+  ctx.strokeStyle = color
+  ctx.fillStyle = color
+  ctx.lineWidth = Math.max(1.6, size * 0.12)
+  ctx.lineCap = 'round'
+  ctx.lineJoin = 'round'
+  ctx.beginPath()
+
+  switch (status) {
+    case 'ranked':
+      // Two stacked chevrons pointing up.
+      ctx.moveTo(-0.62 * u, 0.02 * u)
+      ctx.lineTo(0, -0.6 * u)
+      ctx.lineTo(0.62 * u, 0.02 * u)
+      ctx.moveTo(-0.62 * u, 0.66 * u)
+      ctx.lineTo(0, 0.04 * u)
+      ctx.lineTo(0.62 * u, 0.66 * u)
+      ctx.stroke()
+      break
+    case 'approved':
+      // Check mark inside a circle.
+      ctx.arc(0, 0, 0.92 * u, 0, Math.PI * 2)
+      ctx.moveTo(-0.42 * u, 0.02 * u)
+      ctx.lineTo(-0.1 * u, 0.34 * u)
+      ctx.lineTo(0.44 * u, -0.28 * u)
+      ctx.stroke()
+      break
+    case 'qualified':
+      // Check mark inside a rounded square.
+      ctx.roundRect(-0.86 * u, -0.86 * u, 1.72 * u, 1.72 * u, 0.32 * u)
+      ctx.moveTo(-0.42 * u, 0.02 * u)
+      ctx.lineTo(-0.1 * u, 0.34 * u)
+      ctx.lineTo(0.44 * u, -0.28 * u)
+      ctx.stroke()
+      break
+    case 'loved':
+      ctx.moveTo(0, 0.8 * u)
+      ctx.bezierCurveTo(-1.05 * u, 0.12 * u, -0.92 * u, -0.78 * u, -0.42 * u, -0.78 * u)
+      ctx.bezierCurveTo(-0.16 * u, -0.78 * u, 0, -0.56 * u, 0, -0.34 * u)
+      ctx.bezierCurveTo(0, -0.56 * u, 0.16 * u, -0.78 * u, 0.42 * u, -0.78 * u)
+      ctx.bezierCurveTo(0.92 * u, -0.78 * u, 1.05 * u, 0.12 * u, 0, 0.8 * u)
+      ctx.closePath()
+      ctx.fill()
+      break
+    case 'pending':
+      // Clock.
+      ctx.arc(0, 0, 0.92 * u, 0, Math.PI * 2)
+      ctx.moveTo(0, -0.5 * u)
+      ctx.lineTo(0, 0)
+      ctx.lineTo(0.38 * u, 0.24 * u)
+      ctx.stroke()
+      break
+    case 'wip':
+      // Pencil, tip down-left.
+      ctx.rotate(Math.PI / 4)
+      ctx.roundRect(-0.2 * u, -0.95 * u, 0.4 * u, 1.1 * u, 0.08 * u)
+      ctx.moveTo(-0.2 * u, 0.15 * u)
+      ctx.lineTo(0, 0.88 * u)
+      ctx.lineTo(0.2 * u, 0.15 * u)
+      ctx.stroke()
+      break
+    case 'graveyard':
+      // Tombstone with a cross.
+      ctx.moveTo(-0.56 * u, 0.86 * u)
+      ctx.lineTo(-0.56 * u, -0.24 * u)
+      ctx.arc(0, -0.24 * u, 0.56 * u, Math.PI, 0)
+      ctx.lineTo(0.56 * u, 0.86 * u)
+      ctx.closePath()
+      ctx.moveTo(0, -0.42 * u)
+      ctx.lineTo(0, 0.4 * u)
+      ctx.moveTo(-0.26 * u, -0.1 * u)
+      ctx.lineTo(0.26 * u, -0.1 * u)
+      ctx.stroke()
+      break
+  }
+  ctx.restore()
+}
+
+/** Pill with the status icon on the left and its name on the right. */
+function drawMapStatusBadge(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  status: MapStatus,
+  scale: number,
+  alpha: number,
+) {
+  if (alpha <= 0.001) return
+  const { label, color } = MAP_STATUS_STYLES[status]
+  const h = 46 * scale
+  const iconSize = 26 * scale
+  const gap = 12 * scale
+  const padX = 24 * scale
+
+  ctx.save()
+  ctx.globalAlpha = alpha
+  ctx.font = `800 ${Math.round(21 * scale)}px Inter, system-ui, sans-serif`
+  const w = padX * 2 + iconSize + gap + textWidth(ctx, label)
+  const left = cx - w * 0.5
+
+  ctx.fillStyle = 'rgba(11, 15, 28, 0.78)'
+  ctx.strokeStyle = color
+  ctx.lineWidth = Math.max(1.5, 1.8 * scale)
+  ctx.beginPath()
+  ctx.roundRect(left, cy - h * 0.5, w, h, h * 0.5)
+  ctx.fill()
+  ctx.stroke()
+
+  drawMapStatusIcon(ctx, status, left + padX + iconSize * 0.5, cy, iconSize, color)
+
+  ctx.fillStyle = '#f2f3fa'
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'middle'
+  ctx.fillText(label, left + padX + iconSize + gap, cy + 1)
+  ctx.restore()
+}
+
+// ─── Replay recording layer ───────────────────────────────────────────────────
+
+function drawVideoFrame(
+  ctx: CanvasRenderingContext2D,
+  video: HTMLVideoElement,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  mode: 'cover' | 'contain',
+) {
+  const vw = video.videoWidth
+  const vh = video.videoHeight
+  if (!vw || !vh) return
+  const scale = mode === 'cover' ? Math.max(w / vw, h / vh) : Math.min(w / vw, h / vh)
+  const dw = vw * scale
+  const dh = vh * scale
+  ctx.drawImage(video, x + (w - dw) * 0.5, y + (h - dh) * 0.5, dw, dh)
+}
+
+/**
+ * The recording opens from a rounded card (over the fading beatmap stats) into the full frame,
+ * and at the end shrinks and fades away while the results slide comes in.
+ */
+function drawReplayLayer(
+  ctx: CanvasRenderingContext2D,
+  replay: ReplayInput,
+  tl: Timeline,
+  t: number,
+  width: number,
+  height: number,
+  sx: number,
+  accentA: string,
+  accentB: string,
+) {
+  const appear = easeOutCubic(segmentProgress(t, tl.replayStart, tl.replayStart + 0.45))
+  const open = easeInOutCubic(segmentProgress(t, tl.replayStart, tl.replayStart + 0.95))
+  const leave = easeInOutCubic(segmentProgress(t, tl.replayEnd - 0.55, tl.replayEnd + 0.25))
+  const alpha = appear * (1 - leave)
+  if (alpha <= 0.001) return
+
+  const scale = lerp(0.6, 1, open) * lerp(1, 0.86, leave)
+  const w = width * scale
+  const h = height * scale
+  const x = (width - w) * 0.5
+  const y = (height - h) * 0.5
+  const radius = lerp(28 * sx, 0, open) + lerp(0, 36 * sx, leave)
+
+  ctx.save()
+  ctx.globalAlpha = alpha
+  ctx.beginPath()
+  ctx.roundRect(x, y, w, h, radius)
+  ctx.clip()
+  ctx.fillStyle = '#04060c'
+  ctx.fillRect(x, y, w, h)
+
+  const video = replay.video
+  if (video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+    const videoRatio = video.videoWidth / video.videoHeight
+    if (Math.abs(videoRatio - width / height) > 0.02) {
+      // Not 16:9: keep the whole recording visible over a dimmed, enlarged copy of itself.
+      drawVideoFrame(ctx, video, x, y, w, h, 'cover')
+      ctx.fillStyle = 'rgba(4, 6, 12, 0.74)'
+      ctx.fillRect(x, y, w, h)
+      drawVideoFrame(ctx, video, x, y, w, h, 'contain')
+    } else {
+      drawVideoFrame(ctx, video, x, y, w, h, 'cover')
+    }
+  }
+
+  if (leave > 0.001) {
+    ctx.fillStyle = `rgba(4, 6, 12, ${(0.55 * leave).toFixed(3)})`
+    ctx.fillRect(x, y, w, h)
+  }
+  ctx.restore()
+
+  // Accent outline while the recording is a card (opening or leaving).
+  const outline = clamp((1 - open) * 1.2 + leave)
+  if (outline > 0.01) {
+    const grad = ctx.createLinearGradient(x, y, x + w, y + h)
+    grad.addColorStop(0, accentA)
+    grad.addColorStop(1, accentB)
+    ctx.save()
+    ctx.globalAlpha = alpha * outline
+    ctx.strokeStyle = grad
+    ctx.lineWidth = Math.max(2, 3 * sx)
+    ctx.beginPath()
+    ctx.roundRect(x, y, w, h, radius)
+    ctx.stroke()
+    ctx.restore()
+  }
+}
+
 function drawTopPill(
   ctx: CanvasRenderingContext2D,
   cx: number,
@@ -1020,7 +1356,11 @@ export function renderFrame(
   width: number,
   height: number,
 ): void {
-  const t = ((rawTime % TOTAL_DURATION) + TOTAL_DURATION) % TOTAL_DURATION
+  const tl = getTimeline(input.replay?.duration)
+  const total = tl.total
+  const t = ((rawTime % total) + total) % total
+  // The results slide keeps its own clock; a replay pushes it back to the end of the video.
+  const tr = t - tl.resultsShift
   const sx = width / 1920
   const sy = height / 1080
   const { profile, selectedScore, mapData, manualBeatmapTitle, textures } = input
@@ -1038,9 +1378,9 @@ export function renderFrame(
   const s2Out = 1 - easeInOutCubic(segmentProgress(t, 10.2, 10.95))
   const s2Alpha = t >= 4.7 && t < 11.0 ? s2In * s2Out : 0
 
-  const s3In = easeOutCubic(segmentProgress(t, 10.72, 11.42))
-  const s3Out = 1 - easeInOutCubic(segmentProgress(t, 17.35, 18.0))
-  const s3Alpha = t >= 10.4 ? s3In * s3Out : 0
+  const s3In = easeOutCubic(segmentProgress(tr, 10.72, 11.42))
+  const s3Out = 1 - easeInOutCubic(segmentProgress(tr, 17.35, 18.0))
+  const s3Alpha = tr >= 10.4 ? s3In * s3Out : 0
 
   const baseBg = ctx.createLinearGradient(0, 0, width, height)
   baseBg.addColorStop(0, materialYou ? '#171426' : '#090b16')
@@ -1049,7 +1389,7 @@ export function renderFrame(
   ctx.fillStyle = baseBg
   ctx.fillRect(0, 0, width, height)
 
-  const bgZoom = 1.06 + 0.03 * Math.sin((t / TOTAL_DURATION) * Math.PI)
+  const bgZoom = 1.06 + 0.03 * Math.sin((t / total) * Math.PI)
   const coverBlend = easeInOutCubic(segmentProgress(t, 4.7, 5.6))
 
   if (textures.bannerBlurred && coverBlend < 0.999) {
@@ -1448,7 +1788,8 @@ export function renderFrame(
     ctx.font = `700 ${Math.round(24 * sx)}px Inter, system-ui, sans-serif`
     ctx.fillText(fitText(ctx, diffLine, width * 0.76), cx, cy + coverRadius + 138 * sy + yOff)
 
-    if (mapData && [mapData.total_objects, mapData.count_circles, mapData.count_sliders, mapData.count_spinners, mapData.max_combo].some((value) => value != null)) {
+    const hasCounts = mapData != null && [mapData.total_objects, mapData.count_circles, mapData.count_sliders, mapData.count_spinners, mapData.max_combo].some((value) => value != null)
+    if (mapData && hasCounts) {
       const counts = [
         mapData.total_objects != null ? `${mapData.total_objects} OBJECTS` : null,
         mapData.count_circles != null ? `${mapData.count_circles} CIRCLES` : null,
@@ -1461,10 +1802,28 @@ export function renderFrame(
       ctx.fillText(fitText(ctx, counts, width * 0.8), cx, cy + coverRadius + 178 * sy + yOff)
     }
     ctx.restore()
+
+    // Ranked / loved / graveyard… with its icon, right under the map information.
+    const mapStatus = mapData ? resolveMapStatusCached(mapData) : null
+    if (mapStatus) {
+      const statusProg = easeOutCubic(segmentProgress(t, 5.5, 6.25))
+      drawMapStatusBadge(
+        ctx,
+        cx,
+        cy + coverRadius + (hasCounts ? 246 : 196) * sy + (1 - statusProg) * 16 * sy,
+        mapStatus,
+        sx,
+        s2Alpha * statusProg,
+      )
+    }
+  }
+
+  if (input.replay && tl.hasReplay) {
+    drawReplayLayer(ctx, input.replay, tl, t, width, height, sx, accentA, accentB)
   }
 
   if (s3Alpha > 0.001) {
-    const enter3 = easeOutQuart(segmentProgress(t, 10.72, 11.42))
+    const enter3 = easeOutQuart(segmentProgress(tr, 10.72, 11.42))
 
     const leftX = width * 0.23
     const leftY = height * 0.43
@@ -1472,7 +1831,7 @@ export function renderFrame(
     ctx.save()
     ctx.globalAlpha = s3Alpha * enter3
     // The player card glides in from the left and settles softly into place.
-    const cardSlide = easeOutQuart(segmentProgress(t, 10.72, 11.65))
+    const cardSlide = easeOutQuart(segmentProgress(tr, 10.72, 11.65))
     ctx.translate(-(1 - cardSlide) * 120 * sx, 0)
 
     const cardW = 360 * sx
@@ -1542,7 +1901,7 @@ export function renderFrame(
     ctx.save()
     ctx.globalAlpha = s3Alpha
 
-    const gradeProg = segmentProgress(t, 11.1, 11.95)
+    const gradeProg = segmentProgress(tr, 11.1, 11.95)
     drawGradeBadge(
       ctx,
       rightStartX + 110 * sx,
@@ -1552,7 +1911,7 @@ export function renderFrame(
       gradeProg,
     )
 
-    const heroProg = easeOutCubic(segmentProgress(t, 11.25, 12.1))
+    const heroProg = easeOutCubic(segmentProgress(tr, 11.25, 12.1))
     const heroX = rightStartX + 255 * sx + (1 - heroProg) * 35 * sx
     ctx.save()
     ctx.globalAlpha = s3Alpha * heroProg
@@ -1563,7 +1922,7 @@ export function renderFrame(
     ctx.font = `800 ${Math.round(16 * sx)}px Inter, system-ui, sans-serif`
     ctx.fillText('PERFORMANCE RESULT', heroX, height * 0.20)
 
-    const countProg = easeOutQuart(segmentProgress(t, 11.3, 12.8))
+    const countProg = easeOutQuart(segmentProgress(tr, 11.3, 12.8))
     const rawScore = selectedScore?.score ?? 0
     const shownScore = Math.round(rawScore * countProg)
     ctx.fillStyle = '#ffffff'
@@ -1631,7 +1990,7 @@ export function renderFrame(
     const gridTop = height * 0.47
 
     metrics.forEach((m, i) => {
-      const mProg = easeOutCubic(segmentProgress(t, 11.45 + i * 0.14, 12.15 + i * 0.14))
+      const mProg = easeOutCubic(segmentProgress(tr, 11.45 + i * 0.14, 12.15 + i * 0.14))
       if (mProg <= 0.01) return
       const col = i % cols
       const row = Math.floor(i / cols)
