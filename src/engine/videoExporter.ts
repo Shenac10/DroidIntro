@@ -1,6 +1,7 @@
+import { ExactReplayFrames, detectFrameGrid } from './replayFrames'
 import { getTimeline, renderFrame, type RenderInput, type ReplayInput, type Timeline } from './cinematicRenderer'
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer'
-import { buildTimelineCues, scheduleSoundCue } from './audioCues'
+import { buildTimelineCues, scheduleSoundCue, MAP_PREVIEW_VOLUME, SFX_GAIN } from './audioCues'
 
 export interface ExportPreset {
   id: string
@@ -62,7 +63,7 @@ interface ExportAudioMix {
 const MAP_AUDIO_START = 5.35
 const MAP_AUDIO_FADE_START = 10.2
 const MAP_AUDIO_FADE_END = 10.95
-const MAP_AUDIO_VOLUME = 0.20
+const MAP_AUDIO_VOLUME = MAP_PREVIEW_VOLUME
 
 /** The recording's own sound (music + hit sounds) is the main audio while it is on screen. */
 const REPLAY_AUDIO_VOLUME = 0.9
@@ -88,6 +89,29 @@ function createCompressor(ctx: BaseAudioContext): DynamicsCompressorNode {
   compressor.attack.value = 0.006
   compressor.release.value = 0.18
   return compressor
+}
+
+/**
+ * Cadena de salida común: música y replay pasan por el compresor; los efectos entran después
+ * (con su ganancia) para que se oigan igual que en la vista previa; un limitador evita recortes.
+ */
+function createOutputChain(ctx: BaseAudioContext, finalDestination: AudioNode): { music: AudioNode; sfx: AudioNode } {
+  const compressor = createCompressor(ctx)
+  const master = ctx.createGain()
+  master.gain.value = 1.0
+  const sfx = ctx.createGain()
+  sfx.gain.value = SFX_GAIN
+  const limiter = ctx.createDynamicsCompressor()
+  limiter.threshold.value = -2
+  limiter.knee.value = 0
+  limiter.ratio.value = 20
+  limiter.attack.value = 0.002
+  limiter.release.value = 0.12
+  compressor.connect(master)
+  sfx.connect(master)
+  master.connect(limiter)
+  limiter.connect(finalDestination)
+  return { music: compressor, sfx }
 }
 
 /** Beatmap preview song under the beatmap stats; `origin` is where timeline 0 sits on the context clock. */
@@ -151,11 +175,7 @@ async function createExportAudioMix(
   }
 
   const destination = audioContext.createMediaStreamDestination()
-  const compressor = createCompressor(audioContext)
-  const master = audioContext.createGain()
-  master.gain.value = 1.0
-  compressor.connect(master)
-  master.connect(destination)
+  const { music: compressor, sfx: sfxBus } = createOutputChain(audioContext, destination)
 
   // The synthesized cues remain available when the preview host blocks CORS audio.
   const songBuffer = await decodeAudioFrom(audioContext, audioUrl)
@@ -166,7 +186,7 @@ async function createExportAudioMix(
     const origin = audioContext.currentTime + 0.08
     if (songBuffer) scheduleSongClip(audioContext, compressor, songBuffer, origin)
     if (replayBuffer) scheduleReplayClip(audioContext, compressor, replayBuffer, origin, timeline)
-    for (const cue of cues) scheduleSoundCue(audioContext, compressor, cue, origin + cue.at)
+    for (const cue of cues) scheduleSoundCue(audioContext, sfxBus, cue, origin + cue.at)
     return origin
   }
 
@@ -309,39 +329,6 @@ async function addWebmDuration(blob: Blob, durationSeconds: number): Promise<Blo
     output.set(encodeEbmlSize(oldSize + sizeDelta, segment.sizeLength), segmentSizeOffset)
   }
   return new Blob([output], { type: blob.type || 'video/webm' })
-}
-
-/**
- * Moves the recording to `time` and resolves once that frame can be painted. The timeout only
- * protects against a browser that never fires `seeked`; it is not part of the normal path.
- */
-function seekVideoTo(video: HTMLVideoElement, time: number, timeoutMs = 5000): Promise<void> {
-  return new Promise((resolve) => {
-    if (video.readyState >= 2 && Math.abs(video.currentTime - time) < 0.0005) {
-      resolve()
-      return
-    }
-    let timer = 0
-    const done = () => {
-      window.clearTimeout(timer)
-      video.removeEventListener('seeked', done)
-      resolve()
-    }
-    timer = window.setTimeout(done, timeoutMs)
-    video.addEventListener('seeked', done)
-    video.currentTime = time
-  })
-}
-
-/** Offline export: puts the recording on the exact frame that belongs to timeline time `t`. */
-async function prepareReplayFrame(replay: ReplayInput | null | undefined, timeline: Timeline, t: number): Promise<void> {
-  const video = replay?.video
-  if (!replay || !video || !timeline.hasReplay) return
-  // Outside the window where the recording is visible there is nothing to decode.
-  if (t < timeline.replayStart - 0.05 || t > timeline.replayEnd + 0.4) return
-  const length = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : replay.duration
-  const target = Math.min(Math.max(0, t - timeline.replayStart), Math.max(0, length - 0.001))
-  await seekVideoTo(video, target)
 }
 
 /** Real-time fallback: the recording plays on its own clock and is nudged back when it drifts. */
@@ -572,11 +559,7 @@ async function renderOfflineAudio(
   const length = Math.ceil(timeline.total * AUDIO_SAMPLE_RATE)
   const ctx = new OfflineAudioContext(2, length, AUDIO_SAMPLE_RATE)
 
-  const compressor = createCompressor(ctx)
-  const master = ctx.createGain()
-  master.gain.value = 1.0
-  compressor.connect(master)
-  master.connect(ctx.destination)
+  const { music: compressor, sfx: sfxBus } = createOutputChain(ctx, ctx.destination)
 
   // The synthesized cues remain available when the host blocks CORS audio.
   const songBuffer = await decodeAudioFrom(ctx, audioUrl)
@@ -589,7 +572,7 @@ async function renderOfflineAudio(
     else replayAudioMissing = Boolean(replayUrl)
   }
 
-  for (const cue of buildTimelineCues(finalScore, timeline)) scheduleSoundCue(ctx, compressor, cue, cue.at)
+  for (const cue of buildTimelineCues(finalScore, timeline)) scheduleSoundCue(ctx, sfxBus, cue, cue.at)
   return { buffer: await ctx.startRendering(), replayAudioMissing }
 }
 
@@ -679,17 +662,30 @@ async function exportExact(
     const totalFrames = Math.max(1, Math.round(timeline.total * preset.fps))
     const frameDurationUs = 1_000_000 / preset.fps
     let lastYield = performance.now()
-    if (replayVideo) {
+    // Fotogramas del replay: exactos por tiempo y, si el vídeo tiene menos FPS que la exportación,
+    // mezclados con el siguiente (interpolación) para que el movimiento no vaya a saltos.
+    let replayFrames: ExactReplayFrames | null = null
+    const frameInput: RenderInput = { ...input, replay: input.replay ? { ...input.replay, frame: null } : null }
+    if (replayVideo && input.replay && timeline.hasReplay) {
       // The soundtrack is mixed separately; the element is only a source of frames here.
       replayVideo.pause()
       replayVideo.muted = true
+      const grid = await detectFrameGrid(replayVideo).catch(() => null)
+      checkAbort()
+      replayFrames = new ExactReplayFrames(replayVideo, input.replay.duration, grid)
     }
+    const outputInterval = 1 / preset.fps
     for (let frame = 0; frame < totalFrames; frame++) {
       checkAbort()
       const frameTime = frame / preset.fps
-      await prepareReplayFrame(input.replay, timeline, frameTime)
+      if (replayFrames && frameInput.replay) {
+        const visible = frameTime >= timeline.replayStart && frameTime <= timeline.replayEnd + 0.4
+        frameInput.replay.frame = visible
+          ? await replayFrames.prepare(frameTime - timeline.replayStart, outputInterval)
+          : null
+      }
       checkAbort()
-      renderFrame(ctx, input, frameTime, preset.width, preset.height)
+      renderFrame(ctx, frameInput, frameTime, preset.width, preset.height)
 
       const videoFrame = new VideoFrame(canvas, {
         timestamp: Math.round(frame * frameDurationUs),

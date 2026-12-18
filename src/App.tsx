@@ -13,7 +13,8 @@ import {
   type RenderTextures,
 } from './engine/cinematicRenderer'
 import { EXPORT_PRESETS, EXPORT_RESOLUTIONS, EXPORT_FRAME_RATES, exportIntroVideo, type ExportPreset } from './engine/videoExporter'
-import { buildTimelineCues, scheduleSoundCue } from './engine/audioCues'
+import { buildTimelineCues, scheduleSoundCue, MAP_PREVIEW_VOLUME, SFX_GAIN } from './engine/audioCues'
+import { LiveReplayFrames } from './engine/replayFrames'
 
 function loadCorsImage(url: string): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
@@ -139,6 +140,9 @@ function App() {
   const timelineRef = useRef(timeline)
   const playingRef = useRef(true)
   const exportingRef = useRef(false)
+  const liveFramesRef = useRef<LiveReplayFrames | null>(null)
+  /** Duración media de un fotograma de pantalla (para decidir si interpolar). */
+  const displayIntervalRef = useRef(1 / 60)
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const audioContextRef = useRef<AudioContext | null>(null)
   const texturesRef = useRef<RenderTextures>({
@@ -168,10 +172,30 @@ function App() {
     if (replayUrl) URL.revokeObjectURL(replayUrl)
   }, [replayUrl])
 
-  const getReplayInput = useCallback((): ReplayInput | null => {
+  // Captura de fotogramas del replay (requestVideoFrameCallback): el lienzo nunca se queda sin
+  // imagen durante un seek y, si el vídeo tiene pocos FPS, se interpola entre fotogramas.
+  useEffect(() => {
+    const video = replayVideoRef.current
+    if (!video || !replayUrl) return
+    const live = new LiveReplayFrames(video)
+    liveFramesRef.current = live
+    live.start()
+    return () => {
+      live.stop()
+      if (liveFramesRef.current === live) liveFramesRef.current = null
+    }
+  }, [replayUrl])
+
+  /** `time`: instante de la línea de tiempo; solo en reproducción se usa el fotograma capturado. */
+  const getReplayInput = useCallback((time?: number): ReplayInput | null => {
     const video = replayVideoRef.current
     if (!video || !replayUrl || !replayDuration) return null
-    return { video, duration: replayDuration, url: replayUrl }
+    let frame: ReplayInput['frame'] = null
+    const live = liveFramesRef.current
+    if (time !== undefined && playingRef.current && !exportingRef.current && live?.hasFrames()) {
+      frame = live.get(time - timelineRef.current.replayStart, displayIntervalRef.current)
+    }
+    return { video, duration: replayDuration, url: replayUrl, frame }
   }, [replayUrl, replayDuration])
 
   useEffect(() => {
@@ -282,7 +306,7 @@ function App() {
           accentPrimary,
           accentSecondary,
           materialYou,
-          replay: getReplayInput(),
+          replay: getReplayInput(timeRef.current),
         },
         timeRef.current,
         canvas.width,
@@ -291,8 +315,12 @@ function App() {
     }
 
     const tick = (now: number) => {
-      const dt = Math.min(0.05, (now - lastTs) / 1000)
+      const rawDt = (now - lastTs) / 1000
+      const dt = Math.min(0.05, rawDt)
       lastTs = now
+      if (rawDt > 0.002 && rawDt < 0.1) {
+        displayIntervalRef.current = displayIntervalRef.current * 0.92 + rawDt * 0.08
+      }
       if (playing && !exporting) {
         timeRef.current = (timeRef.current + dt) % timeline.total
         if (now - lastUiSync > 240) {
@@ -649,7 +677,7 @@ function App() {
         const fade = t <= fadeStart
           ? 1
           : Math.max(0, 1 - (t - fadeStart) / (fadeEnd - fadeStart))
-        audio.volume = 0.20 * fade
+        audio.volume = MAP_PREVIEW_VOLUME * fade
         if (Number.isFinite(audio.duration) && Math.abs(audio.currentTime - target) > 0.5) {
           audio.currentTime = Math.min(target, Math.max(0, audio.duration - 0.05))
         }
@@ -687,7 +715,7 @@ function App() {
     compressor.attack.value = 0.006
     compressor.release.value = 0.18
     const cueBus = audioContext.createGain()
-    cueBus.gain.value = 1.0
+    cueBus.gain.value = SFX_GAIN
     compressor.connect(cueBus)
     cueBus.connect(audioContext.destination)
 
@@ -746,7 +774,9 @@ function App() {
     if (Math.abs(video.currentTime - target) > 0.001) video.currentTime = target
   }, [playing, exporting, timelineTime, timeline, replayUrl, replayDuration])
 
-  // Playing: the recording runs on its own clock and is pulled back when it drifts from the timeline.
+  // Playing: el vídeo corre solo y se alinea con la línea de tiempo ajustando su velocidad
+  // (±8 %) en lugar de saltar con seeks, que son lo que provocaba los tirones. Solo se hace un seek
+  // si la diferencia es muy grande (p. ej. tras mover la barra).
   useEffect(() => {
     const video = replayVideoRef.current
     if (!video || !replayUrl || !replayDuration || !playing || exporting) return
@@ -757,21 +787,37 @@ function App() {
       const target = timeRef.current - replayStart
       if (target < 0 || target >= replayDuration) {
         if (!video.paused) video.pause()
+        if (video.playbackRate !== 1) video.playbackRate = 1
         // Rest on the first frame before the replay opens and on the last one after it.
         const rest = target < 0 ? 0 : Math.max(0, replayDuration - 0.05)
-        if (!video.seeking && Math.abs(video.currentTime - rest) > 0.05) video.currentTime = rest
+        if (!video.seeking && Math.abs(video.currentTime - rest) > 0.05) {
+          video.currentTime = rest
+          liveFramesRef.current?.reset()
+        }
       } else {
         const fade = Math.min(1, target / 0.4, (replayDuration - target) / 0.5)
-        video.muted = !audioEnabled
-        video.volume = REPLAY_PREVIEW_VOLUME * Math.max(0, fade)
+        const volume = REPLAY_PREVIEW_VOLUME * Math.max(0, fade)
+        if (video.muted !== !audioEnabled) video.muted = !audioEnabled
+        if (Math.abs(video.volume - volume) > 0.01) video.volume = volume
         if (video.paused) {
+          if (!video.seeking && Math.abs(video.currentTime - target) > 0.1) {
+            video.currentTime = Math.max(0, target)
+            liveFramesRef.current?.reset()
+          }
           void video.play().catch(() => {
             // The browser refused sound-on playback: keep the picture moving without it.
             video.muted = true
             void video.play().catch(() => undefined)
           })
-        } else if (!video.seeking && Math.abs(video.currentTime - target) > 0.35) {
-          video.currentTime = target
+        } else if (!video.seeking) {
+          const error = target - video.currentTime // > 0: el vídeo va por detrás
+          if (Math.abs(error) > 1) {
+            video.currentTime = target
+            liveFramesRef.current?.reset()
+          } else {
+            const rate = Math.min(1.08, Math.max(0.92, 1 + error * 0.6))
+            if (Math.abs(video.playbackRate - rate) > 0.004) video.playbackRate = rate
+          }
         }
       }
       rafId = requestAnimationFrame(sync)
@@ -781,6 +827,7 @@ function App() {
     return () => {
       cancelAnimationFrame(rafId)
       video.pause()
+      video.playbackRate = 1
     }
   }, [playing, exporting, audioEnabled, timeline, replayUrl, replayDuration])
 

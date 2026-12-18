@@ -6,6 +6,7 @@ import {
   type OsuDroidScore,
 } from '../api/osudroid'
 import type { HinaiBeatmapLookup } from '../api/hinai'
+import { BlurredBackdrop, type ReplayFrame } from './replayFrames'
 
 export interface RenderTextures {
   avatar: HTMLImageElement | null
@@ -24,6 +25,11 @@ export interface ReplayInput {
   duration: number
   /** Object URL of the file; the exporter reads the recording's soundtrack from it. */
   url?: string
+  /**
+   * Fotograma ya preparado (con interpolación y sin huecos durante los seeks). Si no viene,
+   * se dibuja el <video> directamente.
+   */
+  frame?: ReplayFrame | null
 }
 
 export interface RenderInput {
@@ -48,7 +54,7 @@ export const REPLAY_START = 10.2
 /** Time the results scene needs, from its first frame, to be fully on screen. */
 const RESULTS_ENTER_AT = 10.72
 /** How early the results start entering, before the recording has finished. */
-const REPLAY_RESULTS_OVERLAP = 0.35
+const REPLAY_RESULTS_OVERLAP = 0.55
 
 export interface Timeline {
   total: number
@@ -1153,27 +1159,58 @@ function drawMapStatusBadge(
 
 // ─── Replay recording layer ───────────────────────────────────────────────────
 
-function drawVideoFrame(
+let replayBackdrop: BlurredBackdrop | null = null
+
+function drawSource(
   ctx: CanvasRenderingContext2D,
-  video: HTMLVideoElement,
+  source: CanvasImageSource,
+  sw: number,
+  sh: number,
   x: number,
   y: number,
   w: number,
   h: number,
   mode: 'cover' | 'contain',
 ) {
-  const vw = video.videoWidth
-  const vh = video.videoHeight
-  if (!vw || !vh) return
-  const scale = mode === 'cover' ? Math.max(w / vw, h / vh) : Math.min(w / vw, h / vh)
-  const dw = vw * scale
-  const dh = vh * scale
-  ctx.drawImage(video, x + (w - dw) * 0.5, y + (h - dh) * 0.5, dw, dh)
+  if (!sw || !sh) return
+  const scale = mode === 'cover' ? Math.max(w / sw, h / sh) : Math.min(w / sw, h / sh)
+  const dw = sw * scale
+  const dh = sh * scale
+  ctx.drawImage(source, x + (w - dw) * 0.5, y + (h - dh) * 0.5, dw, dh)
+}
+
+/** Dibuja un fotograma; si trae un segundo fotograma lo mezcla encima (interpolación). */
+function drawReplayFrame(
+  ctx: CanvasRenderingContext2D,
+  frame: ReplayFrame,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  mode: 'cover' | 'contain',
+  alpha: number,
+) {
+  ctx.globalAlpha = alpha
+  drawSource(ctx, frame.a, frame.width, frame.height, x, y, w, h, mode)
+  if (frame.b && frame.mix > 0.004) {
+    ctx.globalAlpha = alpha * frame.mix
+    drawSource(ctx, frame.b, frame.width, frame.height, x, y, w, h, mode)
+  }
+  ctx.globalAlpha = 1
+}
+
+/** El fotograma preparado por la app o, si no hay, el que tenga el <video> en este momento. */
+function resolveReplayFrame(replay: ReplayInput): ReplayFrame | null {
+  if (replay.frame) return replay.frame
+  const video = replay.video
+  if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) return null
+  return { a: video, b: null, mix: 0, width: video.videoWidth, height: video.videoHeight, key: video.currentTime }
 }
 
 /**
  * The recording opens from a rounded card (over the fading beatmap stats) into the full frame,
- * and at the end shrinks and fades away while the results slide comes in.
+ * and at the end shrinks and dissolves while the results slide comes in.
+ * Todas las curvas son ease-in-out y largas: ningún borde aparece ni desaparece de golpe.
  */
 function drawReplayLayer(
   ctx: CanvasRenderingContext2D,
@@ -1186,13 +1223,14 @@ function drawReplayLayer(
   accentA: string,
   accentB: string,
 ) {
-  const appear = easeOutCubic(segmentProgress(t, tl.replayStart, tl.replayStart + 0.45))
-  const open = easeInOutCubic(segmentProgress(t, tl.replayStart, tl.replayStart + 0.95))
-  const leave = easeInOutCubic(segmentProgress(t, tl.replayEnd - 0.55, tl.replayEnd + 0.25))
+  const appear = easeInOutCubic(segmentProgress(t, tl.replayStart, tl.replayStart + 0.7))
+  const open = easeInOutCubic(segmentProgress(t, tl.replayStart, tl.replayStart + 1.1))
+  const contentIn = easeInOutCubic(segmentProgress(t, tl.replayStart + 0.12, tl.replayStart + 0.85))
+  const leave = easeInOutCubic(segmentProgress(t, tl.replayEnd - 0.75, tl.replayEnd + 0.3))
   const alpha = appear * (1 - leave)
   if (alpha <= 0.001) return
 
-  const scale = lerp(0.6, 1, open) * lerp(1, 0.86, leave)
+  const scale = lerp(0.78, 1, open) * lerp(1, 0.9, leave)
   const w = width * scale
   const h = height * scale
   const x = (width - w) * 0.5
@@ -1207,21 +1245,31 @@ function drawReplayLayer(
   ctx.fillStyle = '#04060c'
   ctx.fillRect(x, y, w, h)
 
-  const video = replay.video
-  if (video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
-    const videoRatio = video.videoWidth / video.videoHeight
+  const frame = resolveReplayFrame(replay)
+  if (frame && frame.width > 0 && frame.height > 0) {
+    const videoRatio = frame.width / frame.height
+    // El fotograma entra desde el fondo oscuro de la tarjeta, sin aparecer de golpe.
+    const frameAlpha = alpha * contentIn
     if (Math.abs(videoRatio - width / height) > 0.02) {
-      // Not 16:9: keep the whole recording visible over a dimmed, enlarged copy of itself.
-      drawVideoFrame(ctx, video, x, y, w, h, 'cover')
-      ctx.fillStyle = 'rgba(4, 6, 12, 0.74)'
+      // No es 16:9: el vídeo se ve entero sobre una copia suya ampliada y DESENFOCADA de verdad
+      // (se calcula en pequeño, así que cuesta poco), para que no parezca que hay dos imágenes.
+      if (!replayBackdrop) replayBackdrop = new BlurredBackdrop()
+      replayBackdrop.update(frame.a, frame.width, frame.height, frame.key)
+      ctx.globalAlpha = frameAlpha
+      ctx.imageSmoothingEnabled = true
+      ctx.imageSmoothingQuality = 'high'
+      ctx.drawImage(replayBackdrop.canvas, x, y, w, h)
+      ctx.fillStyle = 'rgba(4, 6, 12, 0.38)'
       ctx.fillRect(x, y, w, h)
-      drawVideoFrame(ctx, video, x, y, w, h, 'contain')
+      ctx.globalAlpha = alpha
+      drawReplayFrame(ctx, frame, x, y, w, h, 'contain', frameAlpha)
     } else {
-      drawVideoFrame(ctx, video, x, y, w, h, 'cover')
+      drawReplayFrame(ctx, frame, x, y, w, h, 'cover', frameAlpha)
     }
   }
 
   if (leave > 0.001) {
+    ctx.globalAlpha = alpha
     ctx.fillStyle = `rgba(4, 6, 12, ${(0.55 * leave).toFixed(3)})`
     ctx.fillRect(x, y, w, h)
   }

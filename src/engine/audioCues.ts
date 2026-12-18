@@ -7,6 +7,12 @@ export interface SoundCue {
   frequency?: number
 }
 
+/** Ganancia de los efectos de sonido (transiciones, barras, puntuación…), igual en vista previa y exportación. */
+export const SFX_GAIN = 2.0
+
+/** Volumen de la música de preview del mapa (antes 0.20). */
+export const MAP_PREVIEW_VOLUME = 0.14
+
 /** Score counter window on the results slide's own clock (a replay shifts it, see Timeline). */
 export const SCORE_COUNT_START = 11.3
 export const SCORE_COUNT_END = 12.8
