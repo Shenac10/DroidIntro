@@ -322,7 +322,23 @@ function App() {
         displayIntervalRef.current = displayIntervalRef.current * 0.92 + rawDt * 0.08
       }
       if (playing && !exporting) {
-        timeRef.current = (timeRef.current + dt) % timeline.total
+        const replayVideo = replayVideoRef.current
+        const replayTime = timeRef.current - timeline.replayStart
+        if (
+          timeline.hasReplay &&
+          replayDuration !== null &&
+          replayVideo &&
+          !replayVideo.paused &&
+          !replayVideo.seeking &&
+          replayTime >= 0 &&
+          replayTime < replayDuration
+        ) {
+          // During gameplay, use the media element as the master clock. This
+          // avoids fighting the decoder with per-frame seeks/rate corrections.
+          timeRef.current = timeline.replayStart + replayVideo.currentTime
+        } else {
+          timeRef.current = (timeRef.current + dt) % timeline.total
+        }
         if (now - lastUiSync > 240) {
           lastUiSync = now
           setTimelineTime(timeRef.current)
@@ -814,9 +830,9 @@ function App() {
           if (Math.abs(error) > 1) {
             video.currentTime = target
             liveFramesRef.current?.reset()
-          } else {
-            const rate = Math.min(1.08, Math.max(0.92, 1 + error * 0.6))
-            if (Math.abs(video.playbackRate - rate) > 0.004) video.playbackRate = rate
+          } else if (video.playbackRate !== 1) {
+            // Keep the media clock at a steady 1x; the canvas follows it during gameplay.
+            video.playbackRate = 1
           }
         }
       }

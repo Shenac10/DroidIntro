@@ -8,7 +8,7 @@ export interface SoundCue {
 }
 
 /** Ganancia de los efectos de sonido (transiciones, barras, puntuación…), igual en vista previa y exportación. */
-export const SFX_GAIN = 2.0
+export const SFX_GAIN = 3.2
 
 /** Volumen de la música de preview del mapa (antes 0.20). */
 export const MAP_PREVIEW_VOLUME = 0.14

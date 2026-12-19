@@ -54,7 +54,7 @@ export const REPLAY_START = 10.2
 /** Time the results scene needs, from its first frame, to be fully on screen. */
 const RESULTS_ENTER_AT = 10.72
 /** How early the results start entering, before the recording has finished. */
-const REPLAY_RESULTS_OVERLAP = 0.55
+const REPLAY_RESULTS_BLACK_HOLD = 2.0
 
 export interface Timeline {
   total: number
@@ -86,7 +86,7 @@ export function getTimeline(replayDuration?: number | null): Timeline {
   if (!Number.isFinite(duration) || duration < 0.5) return NO_REPLAY_TIMELINE
   if (lastTimeline && lastTimeline.duration === duration) return lastTimeline.value
   const replayEnd = REPLAY_START + duration
-  const resultsShift = replayEnd - REPLAY_RESULTS_OVERLAP - RESULTS_ENTER_AT
+  const resultsShift = replayEnd + REPLAY_RESULTS_BLACK_HOLD - RESULTS_ENTER_AT
   const value: Timeline = {
     total: BASE_DURATION + resultsShift,
     hasReplay: true,
@@ -2080,5 +2080,24 @@ export function renderFrame(
     })
 
     ctx.restore()
+  }
+
+  // Fade to black when gameplay ends, hold for two seconds, then softly
+  // uncover the results scene. This overlay is deliberately drawn last.
+  if (tl.hasReplay) {
+    const blackIn = easeInOutCubic(segmentProgress(t, tl.replayEnd, tl.replayEnd + 0.38))
+    const blackOut = easeInOutCubic(segmentProgress(
+      t,
+      tl.replayEnd + REPLAY_RESULTS_BLACK_HOLD,
+      tl.replayEnd + REPLAY_RESULTS_BLACK_HOLD + 0.78,
+    ))
+    const blackAlpha = clamp(blackIn * (1 - blackOut))
+    if (blackAlpha > 0.001) {
+      ctx.save()
+      ctx.globalAlpha = blackAlpha
+      ctx.fillStyle = '#000000'
+      ctx.fillRect(0, 0, width, height)
+      ctx.restore()
+    }
   }
 }

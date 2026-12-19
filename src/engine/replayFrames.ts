@@ -221,9 +221,15 @@ export async function detectFrameGrid(
     if (deltas.length < 4) return null
     deltas.sort((x, y) => x - y)
     const interval = deltas[Math.floor(deltas.length / 2)]
-    // Vídeo de FPS variable: la rejilla no es fiable, mejor no interpolar.
-    const spread = deltas[Math.floor(deltas.length * 0.9)] / Math.max(1e-6, deltas[Math.floor(deltas.length * 0.1)])
-    if (!Number.isFinite(interval) || interval <= 0 || spread > 1.35) return null
+    // A median-only grid drifts on VFR recordings: 16/17 ms durations can
+    // accumulate into visible timing error over a long replay. Use indexed
+    // frame access only when both spread and mean-vs-median drift are negligible.
+    const p10 = deltas[Math.floor(deltas.length * 0.1)]
+    const p90 = deltas[Math.floor(deltas.length * 0.9)]
+    const spread = p90 / Math.max(1e-6, p10)
+    const mean = deltas.reduce((sum, delta) => sum + delta, 0) / deltas.length
+    const meanDrift = Math.abs(mean - interval) / interval
+    if (!Number.isFinite(interval) || interval <= 0 || spread > 1.025 || meanDrift > 0.003) return null
     return { interval, offset: times[0] }
   } finally {
     video.pause()
