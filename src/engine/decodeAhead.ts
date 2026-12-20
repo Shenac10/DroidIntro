@@ -8,6 +8,7 @@
  */
 
 import { parseMp4, type Mp4Sample, type Mp4VideoTrack } from './mp4Demux'
+import type { ReplayFrame } from './replayFrames'
 
 /** Segundos de vídeo decodificados por delante del instante actual. */
 const AHEAD = 0.5
@@ -44,6 +45,10 @@ export class DecodeAheadReplay {
   readonly height: number
   /** true si el decodificador falló: hay que volver al <video>. */
   failed = false
+  /** Segundos de vídeo decodificados por delante (la exportación necesita muy poco). */
+  ahead = AHEAD
+  /** Exportación: no se abandona el modo por ir "con retraso" (se espera a cada fotograma). */
+  exporting = false
 
   private readonly track: Mp4VideoTrack
   private readonly data: ArrayBuffer
@@ -141,7 +146,7 @@ export class DecodeAheadReplay {
     const ended = t >= this.samples[this.samples.length - 1].pts
     if (!ended && lateMs > STARVED_LATE_MS) {
       // Con un dispositivo que no puede decodificar a tiempo, el <video> normal degrada mejor: se vuelve a él.
-      if (++this.starvedStreak >= STARVED_FRAMES) this.failed = true
+      if (!this.exporting && ++this.starvedStreak >= STARVED_FRAMES) this.failed = true
     } else if (lateMs < STARVED_LATE_MS / 2) this.starvedStreak = 0
     // Se ignora el final del vídeo (no hay más fotogramas que mostrar).
     if (lateMs > this.meanInterval * 1600 && t < this.samples[this.samples.length - 1].pts) {
@@ -173,6 +178,38 @@ export class DecodeAheadReplay {
     const mix = (t - prev.pts) / span
     if (mix < 0.02) return { a, b: null, mix: 0 }
     return { a, b: next.bitmap, mix: Math.min(1, mix) }
+  }
+
+  /**
+   * Exportación: espera a que el fotograma de `time` (y el siguiente, para mezclar) estén decodificados y los
+   * devuelve. Sin seeks del <video>: el decodificador recibe los fotogramas por su tiempo exacto, así que no
+   * hay fotogramas repetidos ni saltos dobles por culpa de un seek que cae en el fotograma anterior.
+   * `null` si el decodificador falló (hay que volver al método con <video>).
+   */
+  async frameForExport(time: number, outputInterval: number, blend: boolean): Promise<ReplayFrame | null> {
+    this.exporting = true
+    this.ahead = 0.15
+    const lastPts = this.samples.reduce((m, s) => (s.pts > m ? s.pts : m), this.firstPts)
+    const startedAt = performance.now()
+    for (;;) {
+      this.update(time)
+      if (this.failed) return null
+      const newest = this.frames.length ? this.frames[this.frames.length - 1].pts : -Infinity
+      // Listo cuando ya hay un fotograma posterior (para mezclar) o no queda más vídeo.
+      if (newest > time + 0.0005 || (newest >= lastPts - 1e-6) || (this.feedIndex >= this.samples.length && time >= lastPts)) break
+      const waited = performance.now() - startedAt
+      // Un decodificador con reordenación (B-frames) no suelta fotogramas hasta recibir varios más: se le da más adelanto.
+      if (waited > 20) this.ahead = Math.min(1.5, Math.max(this.ahead, 0.15 + Math.floor(waited / 20) * 0.1))
+      if (waited > 4000) {
+        // No avanza: se abandona este modo y la exportación sigue con el método por <video>.
+        this.failed = true
+        return null
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 1))
+    }
+    const pair = this.framePairAt(time, outputInterval, blend)
+    if (!pair) return null
+    return { a: pair.a, b: pair.b, mix: pair.mix, width: this.width, height: this.height, key: Math.floor(time * 12) }
   }
 
   dispose(): void {
@@ -220,7 +257,7 @@ export class DecodeAheadReplay {
     const decoder = this.decoder
     if (!decoder || decoder.state !== 'configured') return
     try {
-      while (this.feedIndex < this.samples.length && decoder.decodeQueueSize < MAX_QUEUE && this.lastFedPts < t + AHEAD) {
+      while (this.feedIndex < this.samples.length && decoder.decodeQueueSize < MAX_QUEUE && this.lastFedPts < t + this.ahead) {
         const s = this.samples[this.feedIndex++]
         decoder.decode(new EncodedVideoChunk({
           type: s.key ? 'key' : 'delta',

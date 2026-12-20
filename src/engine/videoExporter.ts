@@ -1,5 +1,7 @@
-import { ExactReplayFrames, alignFrameTimes, detectFrameGrid, loadFrameTimes, measureFirstFrameTime } from './replayFrames'
+import { ExactReplayFrames, REPLAY_FRAME_BLEND, alignFrameTimes, detectFrameGrid, loadFrameTimes, measureFirstFrameTime } from './replayFrames'
+import { DecodeAheadReplay } from './decodeAhead'
 import { getTimeline, renderFrame, type RenderInput, type ReplayInput, type Timeline } from './cinematicRenderer'
+import type { ReplayFrame } from './replayFrames'
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer'
 import { buildTimelineCues, scheduleSoundCue, MAP_PREVIEW_VOLUME, SFX_GAIN } from './audioCues'
 
@@ -665,11 +667,11 @@ async function exportExact(
     // Fotogramas del replay: exactos por tiempo y, si el vídeo tiene menos FPS que la exportación,
     // mezclados con el siguiente (interpolación) para que el movimiento no vaya a saltos.
     let replayFrames: ExactReplayFrames | null = null
+    let decoded: DecodeAheadReplay | null = null
     const frameInput: RenderInput = { ...input, replay: input.replay ? { ...input.replay, frame: null } : null }
-    if (replayVideo && input.replay && timeline.hasReplay) {
-      // The soundtrack is mixed separately; the element is only a source of frames here.
-      replayVideo.pause()
-      replayVideo.muted = true
+    // Método por <video> con seeks (respaldo): exacto por tiempo, pero un seek puede caer en el fotograma anterior.
+    const initSeekFrames = async () => {
+      if (!replayVideo || !input.replay) return
       const grid = await detectFrameGrid(replayVideo).catch(() => null)
       checkAbort()
       // En vídeos de FPS variable (sin rejilla) se leen los tiempos exactos de cada fotograma del contenedor.
@@ -681,15 +683,44 @@ async function exportExact(
       checkAbort()
       replayFrames = new ExactReplayFrames(replayVideo, input.replay.duration, grid, times)
     }
+    if (replayVideo && input.replay && timeline.hasReplay) {
+      // The soundtrack is mixed separately; the element is only a source of frames here.
+      replayVideo.pause()
+      replayVideo.muted = true
+      // Preferido: decodificar el vídeo con WebCodecs y pedir cada fotograma por su tiempo exacto (sin seeks).
+      if (input.replay.url) {
+        try {
+          const blob = await (await fetch(input.replay.url)).blob()
+          decoded = await DecodeAheadReplay.create(blob)
+          if (decoded) {
+            const measured = await measureFirstFrameTime(replayVideo).catch(() => null)
+            if (measured !== null) decoded.alignFirstFrame(measured)
+          }
+        } catch {
+          decoded = null
+        }
+      }
+      checkAbort()
+      if (!decoded) await initSeekFrames()
+    }
     const outputInterval = 1 / preset.fps
     for (let frame = 0; frame < totalFrames; frame++) {
       checkAbort()
       const frameTime = frame / preset.fps
-      if (replayFrames && frameInput.replay) {
+      if ((decoded || replayFrames) && frameInput.replay) {
         const visible = frameTime >= timeline.replayStart && frameTime <= timeline.replayVisibleEnd + 0.05
-        frameInput.replay.frame = visible
-          ? await replayFrames.prepare(frameTime - timeline.replayStart, outputInterval)
-          : null
+        let prepared: ReplayFrame | null = null
+        if (visible && decoded) {
+          prepared = await decoded.frameForExport(frameTime - timeline.replayStart, outputInterval, REPLAY_FRAME_BLEND)
+          if (!prepared && decoded.failed) {
+            // El decodificador falló a mitad: se sigue con el método por <video>.
+            decoded.dispose()
+            decoded = null
+            await initSeekFrames()
+          }
+        }
+        if (visible && !decoded && replayFrames) prepared = await (replayFrames as ExactReplayFrames).prepare(frameTime - timeline.replayStart, outputInterval)
+        frameInput.replay.frame = visible ? prepared : null
       }
       checkAbort()
       renderFrame(ctx, frameInput, frameTime, preset.width, preset.height)
@@ -713,6 +744,8 @@ async function exportExact(
         lastYield = performance.now()
       }
     }
+
+    (decoded as DecodeAheadReplay | null)?.dispose()
 
     const stall = <T,>(p: Promise<T>) => Promise.race([
       p,
