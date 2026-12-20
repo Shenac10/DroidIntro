@@ -6,7 +6,7 @@ import {
   type OsuDroidScore,
 } from '../api/osudroid'
 import type { HinaiBeatmapLookup } from '../api/hinai'
-import { BlurredBackdrop, type ReplayFrame } from './replayFrames'
+import type { ReplayFrame } from './replayFrames'
 
 export interface RenderTextures {
   avatar: HTMLImageElement | null
@@ -53,8 +53,16 @@ export const TOTAL_DURATION = BASE_DURATION
 export const REPLAY_START = 10.2
 /** Time the results scene needs, from its first frame, to be fully on screen. */
 const RESULTS_ENTER_AT = 10.72
-/** How early the results start entering, before the recording has finished. */
-const REPLAY_RESULTS_BLACK_HOLD = 2.0
+/** The recording opens as a circle that grows out of the beatmap medallion, over this many seconds. */
+const REPLAY_IRIS_DURATION = 1.3
+/** The recording dissolves into black over this many seconds... */
+const REPLAY_FADE_DURATION = 0.9
+/** ...starting this long before its last frame (the last frame is held while the fade finishes). */
+const REPLAY_FADE_LEAD = 0.3
+/** Once the screen is fully black, the results slide starts to enter after this many seconds. */
+const REPLAY_BLACK_HOLD = 2.0
+/** The black lifts off the results over this many seconds. */
+const REPLAY_BLACK_LIFT = 0.78
 
 export interface Timeline {
   total: number
@@ -63,6 +71,10 @@ export interface Timeline {
   replayStart: number
   /** The last frame of the recording is reached at this time. */
   replayEnd: number
+  /** The recording starts dissolving into black here. */
+  fadeStart: number
+  /** The screen is completely black from here (exporters stop feeding frames). */
+  replayVisibleEnd: number
   /** Seconds added to every results-scene timestamp (0 without a replay). */
   resultsShift: number
 }
@@ -72,6 +84,8 @@ const NO_REPLAY_TIMELINE: Timeline = {
   hasReplay: false,
   replayStart: REPLAY_START,
   replayEnd: REPLAY_START,
+  fadeStart: REPLAY_START,
+  replayVisibleEnd: REPLAY_START,
   resultsShift: 0,
 }
 
@@ -86,12 +100,16 @@ export function getTimeline(replayDuration?: number | null): Timeline {
   if (!Number.isFinite(duration) || duration < 0.5) return NO_REPLAY_TIMELINE
   if (lastTimeline && lastTimeline.duration === duration) return lastTimeline.value
   const replayEnd = REPLAY_START + duration
-  const resultsShift = replayEnd + REPLAY_RESULTS_BLACK_HOLD - RESULTS_ENTER_AT
+  const fadeStart = Math.max(replayEnd - REPLAY_FADE_LEAD, REPLAY_START + 0.9)
+  const blackAt = fadeStart + REPLAY_FADE_DURATION
+  const resultsShift = blackAt + REPLAY_BLACK_HOLD - RESULTS_ENTER_AT
   const value: Timeline = {
     total: BASE_DURATION + resultsShift,
     hasReplay: true,
     replayStart: REPLAY_START,
     replayEnd,
+    fadeStart,
+    replayVisibleEnd: blackAt,
     resultsShift,
   }
   lastTimeline = { duration, value }
@@ -231,6 +249,13 @@ function easeOutQuart(x: number): number {
   return 1 - Math.pow(1 - c, 4)
 }
 
+function easeInOutQuart(x: number): number {
+  const c = clamp(x)
+  return c < 0.5 ? 8 * c * c * c * c : 1 - Math.pow(-2 * c + 2, 4) / 2
+}
+function easeInOutSine(x: number): number {
+  return -(Math.cos(Math.PI * clamp(x)) - 1) / 2
+}
 function easeInOutCubic(x: number): number {
   const c = clamp(x)
   return c < 0.5 ? 4 * c * c * c : 1 - Math.pow(-2 * c + 2, 3) / 2
@@ -1158,8 +1183,42 @@ function drawMapStatusBadge(
 }
 
 // ─── Replay recording layer ───────────────────────────────────────────────────
+//
+// Entrada (mapa → replay): el medallón del mapa "se abre" como un iris circular que crece hasta llenar
+// el cuadro; la información del mapa se retira en escalonado (franja arriba, título abajo, barras a los
+// lados). Salida (replay → resultados): empuje suave + oscurecimiento y una cortinilla diagonal con
+// borde luminoso que barre de izquierda a derecha; los resultados entran justo detrás del borde.
 
-let replayBackdrop: BlurredBackdrop | null = null
+
+interface ReplayPhase {
+  /** The recording is on screen (at least partially). */
+  visible: boolean
+  /** The recording covers the whole canvas: nothing underneath needs to be painted. */
+  opaque: boolean
+  /** 0..1 radius progress of the opening iris. */
+  iris: number
+  /** 0..1 fade-in of the card's dark base. */
+  appear: number
+  /** 0..1 fade-in of the picture itself. */
+  contentIn: number
+  /** Extra zoom: settles from 1.14 to 1 on entry, pushes in slightly while it dissolves into black. */
+  zoom: number
+}
+
+function replayPhase(t: number, tl: Timeline): ReplayPhase {
+  const start = tl.replayStart
+  const irisEnd = start + REPLAY_IRIS_DURATION
+  const settle = easeOutCubic(segmentProgress(t, start, start + 1.9))
+  const outro = easeInOutSine(segmentProgress(t, tl.fadeStart, tl.replayVisibleEnd))
+  return {
+    visible: t >= start && t < tl.replayVisibleEnd,
+    opaque: t >= irisEnd && t < tl.replayVisibleEnd,
+    iris: easeInOutQuart(segmentProgress(t, start, irisEnd)),
+    appear: easeOutCubic(segmentProgress(t, start, start + 0.3)),
+    contentIn: easeInOutCubic(segmentProgress(t, start + 0.08, start + 0.75)),
+    zoom: lerp(1.14, 1, settle) * lerp(1, 1.04, outro),
+  }
+}
 
 function drawSource(
   ctx: CanvasRenderingContext2D,
@@ -1171,9 +1230,10 @@ function drawSource(
   w: number,
   h: number,
   mode: 'cover' | 'contain',
+  zoom = 1,
 ) {
   if (!sw || !sh) return
-  const scale = mode === 'cover' ? Math.max(w / sw, h / sh) : Math.min(w / sw, h / sh)
+  const scale = (mode === 'cover' ? Math.max(w / sw, h / sh) : Math.min(w / sw, h / sh)) * zoom
   const dw = sw * scale
   const dh = sh * scale
   ctx.drawImage(source, x + (w - dw) * 0.5, y + (h - dh) * 0.5, dw, dh)
@@ -1189,12 +1249,13 @@ function drawReplayFrame(
   h: number,
   mode: 'cover' | 'contain',
   alpha: number,
+  zoom: number,
 ) {
   ctx.globalAlpha = alpha
-  drawSource(ctx, frame.a, frame.width, frame.height, x, y, w, h, mode)
+  drawSource(ctx, frame.a, frame.width, frame.height, x, y, w, h, mode, zoom)
   if (frame.b && frame.mix > 0.004) {
     ctx.globalAlpha = alpha * frame.mix
-    drawSource(ctx, frame.b, frame.width, frame.height, x, y, w, h, mode)
+    drawSource(ctx, frame.b, frame.width, frame.height, x, y, w, h, mode, zoom)
   }
   ctx.globalAlpha = 1
 }
@@ -1204,91 +1265,85 @@ function resolveReplayFrame(replay: ReplayInput): ReplayFrame | null {
   if (replay.frame) return replay.frame
   const video = replay.video
   if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) return null
-  return { a: video, b: null, mix: 0, width: video.videoWidth, height: video.videoHeight, key: video.currentTime }
+  return { a: video, b: null, mix: 0, width: video.videoWidth, height: video.videoHeight, key: Math.floor(video.currentTime * 12) }
 }
 
 /**
- * The recording opens from a rounded card (over the fading beatmap stats) into the full frame,
- * and at the end shrinks and dissolves while the results slide comes in.
- * Todas las curvas son ease-in-out y largas: ningún borde aparece ni desaparece de golpe.
+ * Entrada: iris circular que nace en el medallón del mapa. Con la grabación a pantalla completa no hay
+ * recorte alguno. La salida (fundido a negro) se dibuja aparte, como última capa de `renderFrame`.
  */
 function drawReplayLayer(
   ctx: CanvasRenderingContext2D,
   replay: ReplayInput,
-  tl: Timeline,
-  t: number,
+  ph: ReplayPhase,
   width: number,
   height: number,
   sx: number,
   accentA: string,
   accentB: string,
 ) {
-  const appear = easeInOutCubic(segmentProgress(t, tl.replayStart, tl.replayStart + 0.7))
-  const open = easeInOutCubic(segmentProgress(t, tl.replayStart, tl.replayStart + 1.1))
-  const contentIn = easeInOutCubic(segmentProgress(t, tl.replayStart + 0.12, tl.replayStart + 0.85))
-  const leave = easeInOutCubic(segmentProgress(t, tl.replayEnd - 0.75, tl.replayEnd + 0.3))
-  const alpha = appear * (1 - leave)
-  if (alpha <= 0.001) return
+  if (!ph.visible) return
 
-  const scale = lerp(0.78, 1, open) * lerp(1, 0.9, leave)
-  const w = width * scale
-  const h = height * scale
-  const x = (width - w) * 0.5
-  const y = (height - h) * 0.5
-  const radius = lerp(28 * sx, 0, open) + lerp(0, 36 * sx, leave)
-
-  ctx.save()
-  ctx.globalAlpha = alpha
-  ctx.beginPath()
-  ctx.roundRect(x, y, w, h, radius)
-  ctx.clip()
-  ctx.fillStyle = '#04060c'
-  ctx.fillRect(x, y, w, h)
+  const cx = width * 0.5
+  const cy = height * 0.44
+  const r0 = 150 * sx
+  const r1 = Math.hypot(Math.max(cx, width - cx), Math.max(cy, height - cy)) + 4
+  const irisActive = ph.iris < 0.999
+  const radius = lerp(r0, r1, ph.iris)
 
   const frame = resolveReplayFrame(replay)
-  if (frame && frame.width > 0 && frame.height > 0) {
+  const hasFrame = !!frame && frame.width > 0 && frame.height > 0
+
+  ctx.save()
+  if (irisActive) {
+    ctx.beginPath()
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2)
+    ctx.clip()
+  }
+
+  if (!hasFrame) {
+    // Sin imagen todavía: base oscura, nunca un hueco.
+    ctx.globalAlpha = ph.appear
+    ctx.fillStyle = '#04060c'
+    ctx.fillRect(0, 0, width, height)
+    ctx.globalAlpha = 1
+  } else {
     const videoRatio = frame.width / frame.height
-    // El fotograma entra desde el fondo oscuro de la tarjeta, sin aparecer de golpe.
-    const frameAlpha = alpha * contentIn
     if (Math.abs(videoRatio - width / height) > 0.02) {
-      // No es 16:9: el vídeo se ve entero sobre una copia suya ampliada y DESENFOCADA de verdad
-      // (se calcula en pequeño, así que cuesta poco), para que no parezca que hay dos imágenes.
-      if (!replayBackdrop) replayBackdrop = new BlurredBackdrop()
-      replayBackdrop.update(frame.a, frame.width, frame.height, frame.key)
-      ctx.globalAlpha = frameAlpha
-      ctx.imageSmoothingEnabled = true
-      ctx.imageSmoothingQuality = 'high'
-      ctx.drawImage(replayBackdrop.canvas, x, y, w, h)
-      ctx.fillStyle = 'rgba(4, 6, 12, 0.38)'
-      ctx.fillRect(x, y, w, h)
-      ctx.globalAlpha = alpha
-      drawReplayFrame(ctx, frame, x, y, w, h, 'contain', frameAlpha)
+      // No es 16:9: el vídeo se ve entero y las franjas sobrantes quedan en negro puro.
+      ctx.globalAlpha = ph.contentIn
+      ctx.fillStyle = '#000'
+      ctx.fillRect(0, 0, width, height)
+      ctx.globalAlpha = 1
+      drawReplayFrame(ctx, frame, 0, 0, width, height, 'contain', ph.contentIn, ph.zoom)
     } else {
-      drawReplayFrame(ctx, frame, x, y, w, h, 'cover', frameAlpha)
+      drawReplayFrame(ctx, frame, 0, 0, width, height, 'cover', ph.contentIn, ph.zoom)
     }
   }
 
-  if (leave > 0.001) {
-    ctx.globalAlpha = alpha
-    ctx.fillStyle = `rgba(4, 6, 12, ${(0.55 * leave).toFixed(3)})`
-    ctx.fillRect(x, y, w, h)
-  }
   ctx.restore()
 
-  // Accent outline while the recording is a card (opening or leaving).
-  const outline = clamp((1 - open) * 1.2 + leave)
-  if (outline > 0.01) {
-    const grad = ctx.createLinearGradient(x, y, x + w, y + h)
-    grad.addColorStop(0, accentA)
-    grad.addColorStop(1, accentB)
-    ctx.save()
-    ctx.globalAlpha = alpha * outline
-    ctx.strokeStyle = grad
-    ctx.lineWidth = Math.max(2, 3 * sx)
-    ctx.beginPath()
-    ctx.roundRect(x, y, w, h, radius)
-    ctx.stroke()
-    ctx.restore()
+  if (irisActive) {
+    // Aro de acento en el borde del iris; se ensancha y se apaga al abrirse.
+    const fade = Math.pow(1 - ph.iris, 1.4) * ph.appear
+    if (fade > 0.01) {
+      const grad = ctx.createLinearGradient(cx - radius, cy - radius, cx + radius, cy + radius)
+      grad.addColorStop(0, accentA)
+      grad.addColorStop(1, accentB)
+      ctx.save()
+      ctx.strokeStyle = grad
+      ctx.globalAlpha = fade * 0.28
+      ctx.lineWidth = Math.max(8, 22 * sx * (1 - ph.iris * 0.5))
+      ctx.beginPath()
+      ctx.arc(cx, cy, radius, 0, Math.PI * 2)
+      ctx.stroke()
+      ctx.globalAlpha = fade
+      ctx.lineWidth = Math.max(2, 4 * sx)
+      ctx.beginPath()
+      ctx.arc(cx, cy, radius, 0, Math.PI * 2)
+      ctx.stroke()
+      ctx.restore()
+    }
   }
 }
 
@@ -1421,15 +1476,25 @@ export function renderFrame(
   const s1Alpha = t < 5.2 ? s1In * s1Out : 0
 
   const s2In = easeOutCubic(segmentProgress(t, 4.75, 5.55))
-  // Keep the beatmap scene alive until the results scene has visibly entered.
-  // The wider overlap prevents a dark/empty gap between the two slides.
-  const s2Out = 1 - easeInOutCubic(segmentProgress(t, 10.2, 10.95))
-  const s2Alpha = t >= 4.7 && t < 11.0 ? s2In * s2Out : 0
+  // Without a replay the beatmap scene fades into the results. With one, its information leaves in
+  // stages (`exit`) while the recording opens out of the medallion, and the scene is dropped once the
+  // recording has covered it.
+  const replayPhaseNow = input.replay && tl.hasReplay ? replayPhase(t, tl) : null
+  const exit = tl.hasReplay ? easeInOutCubic(segmentProgress(t, tl.replayStart - 0.3, tl.replayStart + 0.65)) : 0
+  const s2Out = tl.hasReplay
+    ? 1 - easeInOutCubic(segmentProgress(t, tl.replayStart + 1.0, tl.replayStart + 1.4))
+    : 1 - easeInOutCubic(segmentProgress(t, 10.2, 10.95))
+  const s2End = tl.hasReplay ? tl.replayStart + 1.5 : 11.0
+  const s2Alpha = t >= 4.7 && t < s2End ? s2In * s2Out : 0
+  // The recording is full-frame and opaque for most of its length: nothing underneath is visible,
+  // so none of it is painted (a large saving on phones).
+  const replayCovers = replayPhaseNow !== null && replayPhaseNow.opaque
 
   const s3In = easeOutCubic(segmentProgress(tr, 10.72, 11.42))
   const s3Out = 1 - easeInOutCubic(segmentProgress(tr, 17.35, 18.0))
   const s3Alpha = tr >= 10.4 ? s3In * s3Out : 0
 
+  if (!replayCovers) {
   const baseBg = ctx.createLinearGradient(0, 0, width, height)
   baseBg.addColorStop(0, materialYou ? '#171426' : '#090b16')
   baseBg.addColorStop(0.5, materialYou ? '#242039' : '#0f1426')
@@ -1742,10 +1807,10 @@ export function renderFrame(
     drawStatStrip(
       ctx,
       cx,
-      118 * sy,
+      118 * sy - exit * 64 * sy,
       stripItems,
       accentA,
-      s2Alpha * easeOutCubic(segmentProgress(t, 4.95, 5.65)),
+      s2Alpha * (1 - exit) * easeOutCubic(segmentProgress(t, 4.95, 5.65)),
       sx,
       segmentProgress(t, 4.85, 6.15),
     )
@@ -1808,13 +1873,13 @@ export function renderFrame(
       labelFont: 26 * sx,
       minGap: 70 * sx,
     }
-    drawVerticalStatBars(ctx, width * 0.215, cy + 120 * sy, sideBarStyle, leftBars, barAnim, s2Alpha)
-    drawVerticalStatBars(ctx, width * 0.785, cy + 120 * sy, sideBarStyle, rightBars, barAnim, s2Alpha)
+    drawVerticalStatBars(ctx, width * 0.215 - exit * 150 * sx, cy + 120 * sy, sideBarStyle, leftBars, barAnim, s2Alpha * (1 - exit))
+    drawVerticalStatBars(ctx, width * 0.785 + exit * 150 * sx, cy + 120 * sy, sideBarStyle, rightBars, barAnim, s2Alpha * (1 - exit))
 
     const titleProg = easeOutCubic(segmentProgress(t, 5.1, 5.95))
-    const yOff = (1 - titleProg) * 22 * sy
+    const yOff = (1 - titleProg) * 22 * sy + exit * 38 * sy
     ctx.save()
-    ctx.globalAlpha = s2Alpha * titleProg
+    ctx.globalAlpha = s2Alpha * titleProg * (1 - exit)
     ctx.textAlign = 'center'
     ctx.textBaseline = 'top'
 
@@ -1858,16 +1923,18 @@ export function renderFrame(
       drawMapStatusBadge(
         ctx,
         cx,
-        cy + coverRadius + (hasCounts ? 246 : 196) * sy + (1 - statusProg) * 16 * sy,
+        cy + coverRadius + (hasCounts ? 246 : 196) * sy + (1 - statusProg) * 16 * sy + exit * 30 * sy,
         mapStatus,
         sx,
-        s2Alpha * statusProg,
+        s2Alpha * statusProg * (1 - exit),
       )
     }
   }
 
-  if (input.replay && tl.hasReplay) {
-    drawReplayLayer(ctx, input.replay, tl, t, width, height, sx, accentA, accentB)
+  } // !replayCovers
+
+  if (input.replay && replayPhaseNow) {
+    drawReplayLayer(ctx, input.replay, replayPhaseNow, width, height, sx, accentA, accentB)
   }
 
   if (s3Alpha > 0.001) {
@@ -2082,15 +2149,12 @@ export function renderFrame(
     ctx.restore()
   }
 
-  // Fade to black when gameplay ends, hold for two seconds, then softly
-  // uncover the results scene. This overlay is deliberately drawn last.
+  // The recording dissolves into black, the screen stays black for REPLAY_BLACK_HOLD seconds and then
+  // the black lifts off the results slide. This overlay is deliberately drawn last.
   if (tl.hasReplay) {
-    const blackIn = easeInOutCubic(segmentProgress(t, tl.replayEnd, tl.replayEnd + 0.38))
-    const blackOut = easeInOutCubic(segmentProgress(
-      t,
-      tl.replayEnd + REPLAY_RESULTS_BLACK_HOLD,
-      tl.replayEnd + REPLAY_RESULTS_BLACK_HOLD + 0.78,
-    ))
+    const blackIn = easeInOutSine(segmentProgress(t, tl.fadeStart, tl.replayVisibleEnd))
+    const liftStart = tl.replayVisibleEnd + REPLAY_BLACK_HOLD
+    const blackOut = easeInOutCubic(segmentProgress(t, liftStart, liftStart + REPLAY_BLACK_LIFT))
     const blackAlpha = clamp(blackIn * (1 - blackOut))
     if (blackAlpha > 0.001) {
       ctx.save()

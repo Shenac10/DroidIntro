@@ -1,4 +1,4 @@
-import { ExactReplayFrames, detectFrameGrid } from './replayFrames'
+import { ExactReplayFrames, detectFrameGrid, loadFrameTimes } from './replayFrames'
 import { getTimeline, renderFrame, type RenderInput, type ReplayInput, type Timeline } from './cinematicRenderer'
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer'
 import { buildTimelineCues, scheduleSoundCue, MAP_PREVIEW_VOLUME, SFX_GAIN } from './audioCues'
@@ -299,7 +299,7 @@ async function addWebmDuration(blob: Blob, durationSeconds: number): Promise<Blo
   }
 
   let updatedInfo: Uint8Array
-  let sizeDelta = 0
+  let sizeDelta: number
   if (oldDuration) {
     const replacement = durationElement
     sizeDelta = replacement.length - (oldDuration.end - oldDuration.start)
@@ -672,14 +672,17 @@ async function exportExact(
       replayVideo.muted = true
       const grid = await detectFrameGrid(replayVideo).catch(() => null)
       checkAbort()
-      replayFrames = new ExactReplayFrames(replayVideo, input.replay.duration, grid)
+      // En vídeos de FPS variable (sin rejilla) se leen los tiempos exactos de cada fotograma del contenedor.
+      const times = grid ? null : await loadFrameTimes(input.replay.url)
+      checkAbort()
+      replayFrames = new ExactReplayFrames(replayVideo, input.replay.duration, grid, times)
     }
     const outputInterval = 1 / preset.fps
     for (let frame = 0; frame < totalFrames; frame++) {
       checkAbort()
       const frameTime = frame / preset.fps
       if (replayFrames && frameInput.replay) {
-        const visible = frameTime >= timeline.replayStart && frameTime <= timeline.replayEnd + 0.4
+        const visible = frameTime >= timeline.replayStart && frameTime <= timeline.replayVisibleEnd + 0.05
         frameInput.replay.frame = visible
           ? await replayFrames.prepare(frameTime - timeline.replayStart, outputInterval)
           : null

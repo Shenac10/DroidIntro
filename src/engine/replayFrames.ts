@@ -1,14 +1,15 @@
 /**
  * Fotogramas del replay para el lienzo.
  *
- * Problemas que resuelve:
- *  - Tirones: antes el lienzo dibujaba el <video> directamente. Durante un seek el vídeo no tiene
- *    imagen y el lienzo se quedaba en negro un instante. Aquí cada fotograma se copia a un lienzo
- *    propio y, si el vídeo no tiene imagen, se sigue mostrando el último fotograma bueno.
- *  - Interpolación de fotogramas: si el vídeo tiene menos FPS que el destino (p. ej. 30 fps en un
- *    vídeo de 60), se mezclan los dos fotogramas vecinos según el instante exacto.
- *  - Fondo con blur real: copia diminuta del vídeo, desenfocada de verdad y ampliada.
+ *  - Vista previa (`LiveReplayFrames`): el <video> se dibuja directamente en el lienzo, sin copias por
+ *    fotograma (copiar cada fotograma hacía que el decodificador perdiera ~20 % de ellos = tirones).
+ *    Solo se guarda una copia justo antes de un seek, para no enseñar negro mientras el vídeo busca,
+ *    y se mezclan fotogramas únicamente cuando la proporción de FPS vídeo/pantalla no es entera.
+ *  - Exportación (`ExactReplayFrames`): fotograma exacto por tiempo (con seek), con mezcla opcional.
+ *  - Franjas sobrantes (vídeo no 16:9): negro puro, sin fondo desenfocado.
  */
+
+import { parseMp4 } from './mp4Demux'
 
 export interface ReplayFrame {
   /** Fotograma "anterior" (o el único). */
@@ -19,7 +20,7 @@ export interface ReplayFrame {
   mix: number
   width: number
   height: number
-  /** Identifica el contenido de `a` (cambia cuando cambia el fotograma); sirve de caché. */
+  /** Cambia a ~12 Hz con el vídeo; sirve para no redibujar el fondo desenfocado en cada fotograma. */
   key: number
 }
 
@@ -57,105 +58,280 @@ function snapshot(video: HTMLVideoElement, target: HTMLCanvasElement): boolean {
   return true
 }
 
-// ─── Vista previa: fotogramas que llegan con requestVideoFrameCallback ────────
+// ─── Vista previa ─────────────────────────────────────────────────────────────
+
+/** El fondo desenfocado se redibuja como mucho 12 veces por segundo de vídeo: no hace falta más. */
+const BACKDROP_RATE = 12
+
+/** Holgura (s) al buscar un fotograma por tiempo: supera el redondeo a ms de los contenedores y es ínfima frente a un fotograma. */
+const SEEK_ROUNDING_SLACK = 0.0015
+
+/** Frecuencias de pantalla habituales (Hz). */
+const STANDARD_REFRESH_HZ = [30, 48, 50, 60, 72, 75, 90, 100, 120, 144, 165, 240]
+/** Tras cambiar de modo de mezcla no se vuelve a cambiar durante este tiempo (ms): evita oscilaciones. */
+const BLEND_HOLD_MS = 3000
 
 /**
- * Guarda los dos últimos fotogramas presentados por el vídeo. Se muestra el instante pedido con un
- * fotograma de retraso, así siempre hay un fotograma antes y otro después para interpolar.
+ * Estima la frecuencia NOMINAL de la pantalla a partir de los intervalos entre fotogramas de rAF.
+ *
+ * La media de los intervalos no sirve: con la CPU saturada el rAF baja de 60 Hz, la proporción entre
+ * FPS del vídeo y de la pantalla deja de ser entera y se activaba la mezcla de fotogramas, que añade
+ * todavía más carga (medido: 30 fps con CPU ×4 → copias de lienzo y ~50 % de fotogramas descartados).
+ * Aquí se usa un percentil bajo de los últimos intervalos, ajustado a una frecuencia estándar, y además
+ * se informa de si el dispositivo va justo (`overloaded`) para no mezclar nunca en ese caso.
+ */
+export class RefreshEstimator {
+  private readonly window = new Float32Array(120)
+  private count = 0
+  private cursor = 0
+  private sinceRecompute = 0
+  private nominalValue = 1 / 60
+  private actualValue = 1 / 60
+
+  push(dt: number): void {
+    if (!(dt > 0.002 && dt < 0.1)) return
+    this.actualValue = this.actualValue * 0.92 + dt * 0.08
+    this.window[this.cursor] = dt
+    this.cursor = (this.cursor + 1) % this.window.length
+    this.count = Math.min(this.window.length, this.count + 1)
+    if (++this.sinceRecompute < 20 || this.count < 40) return
+    this.sinceRecompute = 0
+    const sorted = Array.from(this.window.subarray(0, this.count)).sort((a, b) => a - b)
+    const low = sorted[Math.floor(sorted.length * 0.3)]
+    let best = this.nominalValue
+    let bestError = Infinity
+    for (const hz of STANDARD_REFRESH_HZ) {
+      const error = Math.abs(Math.log(low * hz))
+      if (error < bestError) {
+        bestError = error
+        best = 1 / hz
+      }
+    }
+    this.nominalValue = best
+  }
+
+  /** Duración de un fotograma de pantalla (s) a la frecuencia nominal. */
+  get nominal(): number {
+    return this.nominalValue
+  }
+
+  /** El dispositivo no llega a la frecuencia nominal (la mitad de los fotogramas llegan >25 % tarde). */
+  get overloaded(): boolean {
+    return this.actualValue > this.nominalValue * 1.25
+  }
+}
+
+/** Tolerancia para considerar "entera" la proporción entre FPS del vídeo y de la pantalla. */
+const INTEGER_RATIO_TOLERANCE = 0.12
+
+/**
+ * ¿Hace falta mezclar fotogramas? Solo cuando el vídeo tiene menos FPS que la pantalla Y la
+ * proporción no es entera (24 fps en 60 Hz, 60 fps en 90 Hz…): ahí la cadencia es irregular
+ * por naturaleza. Con proporción entera (30 en 60, 60 en 120) repetir el fotograma es perfecto,
+ * y mezclar solo añadiría imágenes dobles.
+ */
+export function needsFrameBlend(videoInterval: number, outputInterval: number): boolean {
+  if (!REPLAY_FRAME_BLEND || videoInterval <= 0 || outputInterval <= 0) return false
+  const ratio = videoInterval / outputInterval
+  if (ratio < 1.2) return false
+  return Math.abs(ratio - Math.round(ratio)) > INTEGER_RATIO_TOLERANCE
+}
+
+/**
+ * Fotogramas del replay para la vista previa.
+ *
+ * Regla de oro: **el vídeo se dibuja directamente en el lienzo**. El navegador ya elige él solo el
+ * fotograma correcto para cada refresco de pantalla (con su propio algoritmo de cadencia). Copiar cada
+ * fotograma a un lienzo intermedio (lo que se hacía antes) obliga al decodificador a esperar y
+ * provocaba que cayera ~20 % de los fotogramas: eso eran los tirones.
+ *
+ * Tampoco se usa `requestVideoFrameCallback` salvo para mezclar fotogramas: solo registrar esa callback
+ * (aunque no haga nada) ya cambia cómo el navegador presenta el vídeo y hacía perder fotogramas.
+ * Los FPS del vídeo se miden con `getVideoPlaybackQuality()`, que es gratis.
+ *
+ * Solo se copia un fotograma cuando de verdad hace falta:
+ *  - `hold()`: justo antes de un seek, para seguir mostrando el último fotograma bueno mientras el
+ *    vídeo busca (así nunca se ve negro). Son unas pocas copias por reproducción.
+ *  - mezcla de fotogramas, únicamente con proporciones de FPS no enteras (ver `needsFrameBlend`).
  */
 export class LiveReplayFrames {
   private readonly video: VideoWithFrameCallback
-  private slots: Array<{ canvas: HTMLCanvasElement; time: number }> = [
-    { canvas: makeCanvas(), time: -1 },
-    { canvas: makeCanvas(), time: -1 },
-    { canvas: makeCanvas(), time: -1 },
-  ]
+  private active = false
+  private capturing = false
+  private handle = 0
+  /** Intervalo medio entre fotogramas del vídeo (s). */
+  private interval = 0
+  private sampleWall = 0
+  private sample: { frames: number; time: number } | null = null
+  private lastMedia = -1
+  private lastNow = 0
+  private blendOn = false
+  private blendHoldUntil = 0
+  private readonly refresh = new RefreshEstimator()
+  private slots: Array<{ canvas: HTMLCanvasElement; time: number }> | null = null
   /** Índices de `slots` de más antiguo a más reciente. */
   private order = [0, 1, 2]
-  private handle = 0
-  private running = false
-  private interval = 0
+  private fallback: HTMLCanvasElement | null = null
+  private hasFallback = false
   private frame: ReplayFrame
 
   constructor(video: HTMLVideoElement) {
     this.video = video as VideoWithFrameCallback
-    this.frame = { a: this.slots[0].canvas, b: null, mix: 0, width: 2, height: 2, key: -1 }
+    this.frame = { a: video, b: null, mix: 0, width: 2, height: 2, key: -1 }
   }
 
   start(): void {
-    if (this.running || !supportsVideoFrameCallback(this.video)) return
-    this.running = true
-    const onFrame = (_now: number, meta: { mediaTime: number }) => {
-      if (!this.running) return
-      this.push(meta.mediaTime)
+    this.active = true
+  }
+
+  stop(): void {
+    this.active = false
+    this.stopCapture()
+  }
+
+  /** Captura de fotogramas con callback del vídeo: solo para mezclar fotogramas. */
+  private startCapture(): void {
+    if (this.capturing || !supportsVideoFrameCallback(this.video)) return
+    this.capturing = true
+    const onFrame = (now: number, meta: { mediaTime: number }) => {
+      if (!this.capturing) return
+      this.note(now, meta.mediaTime)
       this.handle = this.video.requestVideoFrameCallback!(onFrame)
     }
     this.handle = this.video.requestVideoFrameCallback!(onFrame)
   }
 
-  stop(): void {
-    this.running = false
+  private stopCapture(): void {
+    this.capturing = false
     if (this.handle && this.video.cancelVideoFrameCallback) this.video.cancelVideoFrameCallback(this.handle)
     this.handle = 0
   }
 
-  /** Olvida lo guardado (tras un salto grande en el tiempo). */
-  reset(): void {
-    for (const slot of this.slots) slot.time = -1
-    this.interval = 0
+  /** Mide los FPS del vídeo (2 veces por segundo) sin ninguna callback por fotograma. */
+  private measure(nowMs: number): void {
+    if (nowMs - this.sampleWall < 500) return
+    this.sampleWall = nowMs
+    const video = this.video
+    if (video.paused || video.seeking || typeof video.getVideoPlaybackQuality !== 'function') {
+      this.sample = null
+      return
+    }
+    const frames = video.getVideoPlaybackQuality().totalVideoFrames
+    const time = video.currentTime
+    const prev = this.sample
+    this.sample = { frames, time }
+    if (!prev || time < prev.time + 0.3 || frames <= prev.frames) return
+    const interval = (time - prev.time) / (frames - prev.frames)
+    if (interval > 0.004 && interval < 0.2) this.interval = this.interval === 0 ? interval : this.interval * 0.7 + interval * 0.3
   }
 
-  private push(mediaTime: number): void {
-    const newest = this.slots[this.order[2]]
-    if (newest.time >= 0 && mediaTime < newest.time - 0.0005) this.reset() // el vídeo ha saltado hacia atrás
+  /** Olvida lo medido y lo copiado (tras un salto grande en el tiempo). */
+  reset(): void {
+    this.lastMedia = -1
+    this.sample = null
+    if (this.slots) for (const slot of this.slots) slot.time = -1
+  }
+
+  /** Alimenta la estimación de la frecuencia de pantalla con el tiempo entre dos fotogramas de rAF (s). */
+  pushFrameTime(dt: number): void {
+    this.refresh.push(dt)
+  }
+
+  /** Guarda el fotograma actual: se seguirá mostrando mientras el vídeo busca (seek). Llamar justo antes de un seek. */
+  hold(): void {
+    const video = this.video
+    if (video.readyState < 2 || video.videoWidth <= 0 || video.seeking) return
+    if (!this.fallback) this.fallback = makeCanvas()
+    this.hasFallback = snapshot(video, this.fallback)
+  }
+
+  /** Solo cuenta (barato). Si la mezcla está activa, además copia el fotograma. */
+  private note(now: number, mediaTime: number): void {
+    if (this.lastMedia >= 0 && mediaTime < this.lastMedia - 0.0005) this.reset() // el vídeo ha saltado hacia atrás
+    if (this.lastMedia >= 0 && mediaTime > this.lastMedia) {
+      const delta = mediaTime - this.lastMedia
+      // Ignora saltos (seeks) y se queda con el intervalo habitual.
+      if (delta < 0.2) this.interval = this.interval === 0 ? delta : this.interval * 0.85 + delta * 0.15
+    }
+    this.lastMedia = mediaTime
+    this.lastNow = now
+    if (!this.blendOn || !this.slots) return
     const oldestIdx = this.order[0]
     const slot = this.slots[oldestIdx]
     if (!snapshot(this.video, slot.canvas)) return
-    const prevNewest = this.slots[this.order[2]]
-    if (prevNewest.time >= 0 && mediaTime > prevNewest.time) {
-      const delta = mediaTime - prevNewest.time
-      // Mediana móvil sencilla: ignora saltos (seeks) y se queda con el intervalo habitual.
-      if (delta < 0.2) this.interval = this.interval === 0 ? delta : this.interval * 0.8 + delta * 0.2
-    }
     slot.time = mediaTime
     this.order = [this.order[1], this.order[2], oldestIdx]
   }
 
   hasFrames(): boolean {
-    return this.slots[this.order[2]].time >= 0
+    return this.video.readyState >= 2 || this.hasFallback
+  }
+
+  /** Duración medida de un fotograma del vídeo (0 si aún no se sabe). */
+  get videoInterval(): number {
+    return this.interval
   }
 
   /**
-   * Fotograma a dibujar para el instante `videoTime` del vídeo.
-   * `outputInterval` es la duración de un fotograma de salida (1/fps de pantalla).
+   * Fotograma a dibujar ahora. Es independiente del reloj de la línea de tiempo: usa el estado real
+   * del vídeo y la frecuencia de pantalla estimada con `pushFrameTime`.
    */
-  get(videoTime: number, outputInterval: number): ReplayFrame | null {
-    const [s0, s1, s2] = this.order.map((i) => this.slots[i])
-    if (s2.time < 0) return null
-    const width = s2.canvas.width
-    const height = s2.canvas.height
+  get(): ReplayFrame | null {
+    const video = this.video
+    const vw = video.videoWidth
+    const vh = video.videoHeight
 
-    const canBlend =
-      REPLAY_FRAME_BLEND &&
-      this.interval > 0 &&
-      this.interval > outputInterval * 1.2 && // vídeo más lento que la pantalla
-      s1.time >= 0 &&
-      s2.time > s1.time
-
-    if (!canBlend) {
-      this.frame = { a: s2.canvas, b: null, mix: 0, width, height, key: s2.time }
-      return this.frame
+    if (this.active) this.measure(performance.now())
+    const overloaded = this.refresh.overloaded
+    const wanted = this.active && !overloaded && needsFrameBlend(this.interval, this.refresh.nominal)
+    const nowMs = performance.now()
+    // Histéresis: tras un cambio se mantiene el modo; solo la sobrecarga lo apaga de inmediato.
+    if (wanted !== this.blendOn && (nowMs >= this.blendHoldUntil || (!wanted && overloaded))) {
+      this.blendOn = wanted
+      this.blendHoldUntil = nowMs + BLEND_HOLD_MS
+      if (wanted) this.startCapture()
+      else this.stopCapture()
+      if (wanted && !this.slots) {
+        this.slots = [
+          { canvas: makeCanvas(), time: -1 },
+          { canvas: makeCanvas(), time: -1 },
+          { canvas: makeCanvas(), time: -1 },
+        ]
+      }
+      if (this.slots) for (const slot of this.slots) slot.time = -1
     }
 
-    // Mostramos el instante pedido con un fotograma de retraso para tener ambos lados.
-    // El tiempo se recorta dentro de la pareja, así un pequeño retraso o adelanto del reloj no
-    // produce un salto de fotograma.
-    const step = s2.time - s1.time
-    const t = videoTime - step
-    const [from, to] = t >= s1.time - 1e-4 || s0.time < 0 || s1.time <= s0.time ? [s1, s2] : [s0, s1]
-    const mix = Math.min(1, Math.max(0, (t - from.time) / (to.time - from.time)))
-    this.frame = { a: from.canvas, b: mix > 0.01 ? to.canvas : null, mix, width, height, key: from.time }
-    return this.frame
+    if (this.blendOn && this.slots) {
+      const [s0, s1, s2] = this.order.map((i) => this.slots![i])
+      if (s2.time >= 0 && s1.time >= 0 && s2.time > s1.time) {
+        // Instante estimado del vídeo ahora mismo (sin depender de ningún otro reloj).
+        const playing = !video.paused && !video.seeking
+        const est = this.lastMedia + (playing ? Math.min((performance.now() - this.lastNow) / 1000, this.interval * 1.5) : 0)
+        // Se muestra con un fotograma de retraso para tener siempre uno antes y otro después.
+        const t = est - (s2.time - s1.time)
+        const [from, to] = t >= s1.time - 1e-4 || s0.time < 0 || s1.time <= s0.time ? [s1, s2] : [s0, s1]
+        const mix = Math.min(1, Math.max(0, (t - from.time) / (to.time - from.time)))
+        this.frame = {
+          a: from.canvas,
+          b: mix > 0.01 ? to.canvas : null,
+          mix,
+          width: s2.canvas.width,
+          height: s2.canvas.height,
+          key: Math.floor(from.time * BACKDROP_RATE),
+        }
+        return this.frame
+      }
+    }
+
+    if (video.readyState >= 2 && !video.seeking && vw > 0 && vh > 0) {
+      this.frame = { a: video, b: null, mix: 0, width: vw, height: vh, key: Math.floor(video.currentTime * BACKDROP_RATE) }
+      return this.frame
+    }
+    if (this.hasFallback && this.fallback) {
+      this.frame = { a: this.fallback, b: null, mix: 0, width: this.fallback.width, height: this.fallback.height, key: -2 }
+      return this.frame
+    }
+    return null
   }
 }
 
@@ -248,11 +424,16 @@ export class ExactReplayFrames {
   private readonly pool: HTMLCanvasElement[] = []
   private frame: ReplayFrame
   readonly duration: number
+  /** Instantes exactos de cada fotograma del vídeo (MP4 de FPS variable), de menor a mayor. */
+  private readonly times: number[] | null
+  /** Fotograma de origen que se mostró en la salida anterior (para detectar los que se repiten). */
+  private lastIndex = -1
 
-  constructor(video: HTMLVideoElement, duration: number, grid: { interval: number; offset: number } | null) {
+  constructor(video: HTMLVideoElement, duration: number, grid: { interval: number; offset: number } | null, times: number[] | null = null) {
     this.video = video
     this.duration = duration
     this.grid = grid
+    this.times = times && times.length > 1 ? times : null
     this.frame = { a: makeCanvas(), b: null, mix: 0, width: 2, height: 2, key: -1 }
   }
 
@@ -262,9 +443,12 @@ export class ExactReplayFrames {
     const grid = this.grid
     const length = Number.isFinite(this.video.duration) && this.video.duration > 0 ? this.video.duration : this.duration
     // Se busca en mitad del tiempo de exposición del fotograma para no caer en el anterior por redondeo.
-    const time = grid
-      ? Math.min(length - 0.001, Math.max(0, grid.offset + (index + 0.3) * grid.interval))
-      : Math.min(length - 0.001, Math.max(0, index))
+    const times = this.times
+    const time = times && !grid
+      ? Math.min(length - 0.001, Math.max(0, times[Math.min(index, times.length - 1)] + SEEK_ROUNDING_SLACK))
+      : grid
+        ? Math.min(length - 0.001, Math.max(0, grid.offset + (index + 0.3) * grid.interval))
+        : Math.min(length - 0.001, Math.max(0, index))
     await seekAndWait(this.video, time)
     const canvas = this.pool.pop() ?? makeCanvas()
     if (!snapshot(this.video, canvas)) {
@@ -286,13 +470,49 @@ export class ExactReplayFrames {
   async prepare(videoTime: number, outputInterval: number): Promise<ReplayFrame | null> {
     const t = Math.min(Math.max(0, videoTime), Math.max(0, this.duration - 0.001))
     const grid = this.grid
+    const times = this.times
+    if (!grid && times) {
+      // FPS variable con tiempos exactos: se muestra cada fotograma en su instante. Cuando a 60 FPS un mismo
+      // fotograma tendría que repetirse (porque el original tardó 33 ms en el siguiente), la repetición se
+      // sustituye por la mezcla temporal real con el siguiente fotograma, y el movimiento no se queda parado.
+      let lo = 0
+      let hi = times.length - 1
+      const key = t + SEEK_ROUNDING_SLACK
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1
+        if (times[mid] <= key) lo = mid
+        else hi = mid - 1
+      }
+      const index = lo
+      const a = await this.load(index)
+      if (!a) return null
+      const repeated = index === this.lastIndex
+      this.lastIndex = index
+      let b: HTMLCanvasElement | null = null
+      let mix = 0
+      if (REPLAY_FRAME_BLEND && repeated && index + 1 < times.length) {
+        const span = times[index + 1] - times[index]
+        const m = span > 0 ? (t - times[index]) / span : 0
+        if (m > 0.05 && m < 0.98) {
+          b = await this.load(index + 1)
+          if (b) mix = m
+        }
+      }
+      this.frame = { a, b, mix, width: a.width, height: a.height, key: Math.floor(t * BACKDROP_RATE) }
+      return this.frame
+    }
     if (!grid) {
       // Sin rejilla conocida: fotograma exacto por seek, como antes.
       const length = Number.isFinite(this.video.duration) && this.video.duration > 0 ? this.video.duration : this.duration
-      await seekAndWait(this.video, Math.min(t, length - 0.001))
+      // Los contenedores (WebM/MKV…) guardan los tiempos en milisegundos redondeados: cuando el tiempo de
+      // exportación coincide justo con un fotograma del vídeo (60→30 o 60→60 fps, lo habitual), un seek al
+      // instante exacto caía a veces en el fotograma ANTERIOR (medido: 1 de cada 3 fotogramas exportados
+      // desplazado = judder en el vídeo final). Una holgura de 1,5 ms cubre el redondeo sin deriva y sin
+      // suposiciones sobre la rejilla (válido también para vídeos de FPS variable).
+      await seekAndWait(this.video, Math.min(t + SEEK_ROUNDING_SLACK, length - 0.001))
       const canvas = this.pool[0] ?? (this.pool[0] = makeCanvas())
       if (!snapshot(this.video, canvas)) return null
-      this.frame = { a: canvas, b: null, mix: 0, width: canvas.width, height: canvas.height, key: t }
+      this.frame = { a: canvas, b: null, mix: 0, width: canvas.width, height: canvas.height, key: Math.floor(t * BACKDROP_RATE) }
       return this.frame
     }
 
@@ -305,86 +525,27 @@ export class ExactReplayFrames {
     const blend = REPLAY_FRAME_BLEND && grid.interval > outputInterval * 1.2 && phase > 0.02
     let b: HTMLCanvasElement | null = null
     if (blend && (index + 1) * grid.interval + grid.offset < this.duration) b = await this.load(index + 1)
-    this.frame = { a, b, mix: b ? phase : 0, width: a.width, height: a.height, key: index }
+    this.frame = { a, b, mix: b ? phase : 0, width: a.width, height: a.height, key: Math.floor(t * BACKDROP_RATE) }
     return this.frame
   }
 
   reset(): void {
     for (const canvas of this.cache.values()) this.pool.push(canvas)
     this.cache.clear()
+    this.lastIndex = -1
   }
 }
 
-// ─── Fondo desenfocado de verdad ──────────────────────────────────────────────
-
-const BLUR_W = 192
-const BLUR_H = 108
-
-/**
- * Copia pequeña del fotograma, desenfocada de verdad y lista para ampliarse sobre todo el lienzo.
- * Trabaja en 192×108, así que cuesta muy poco por fotograma.
- */
-export class BlurredBackdrop {
-  private readonly small = makeCanvas(BLUR_W, BLUR_H)
-  private readonly blurred = makeCanvas(BLUR_W, BLUR_H)
-  private readonly canFilter: boolean
-  private lastKey: unknown = null
-
-  constructor() {
-    const probe = this.blurred.getContext('2d')
-    this.canFilter = !!probe && 'filter' in probe
-  }
-
-  get canvas(): HTMLCanvasElement {
-    return this.blurred
-  }
-
-  /** Redibuja solo si el fotograma ha cambiado (`key` identifica el fotograma). */
-  update(source: CanvasImageSource, sw: number, sh: number, key: unknown): void {
-    if (key === this.lastKey) return
-    this.lastKey = key
-    const sctx = this.small.getContext('2d')
-    const bctx = this.blurred.getContext('2d')
-    if (!sctx || !bctx || !sw || !sh) return
-
-    // 1) cover en tamaño diminuto, ya ampliado un poco para que el desenfoque no deje bordes.
-    const scale = Math.max(BLUR_W / sw, BLUR_H / sh) * 1.12
-    const dw = sw * scale
-    const dh = sh * scale
-    sctx.imageSmoothingEnabled = true
-    sctx.imageSmoothingQuality = 'high'
-    sctx.drawImage(source, (BLUR_W - dw) * 0.5, (BLUR_H - dh) * 0.5, dw, dh)
-
-    // 2) desenfoque gaussiano real sobre el lienzo pequeño (con margen para los bordes).
-    const radius = 7
-    const pad = radius * 3
-    bctx.save()
-    bctx.clearRect(0, 0, BLUR_W, BLUR_H)
-    if (this.canFilter) {
-      bctx.filter = `blur(${radius}px)`
-      bctx.drawImage(this.small, -pad, -pad, BLUR_W + pad * 2, BLUR_H + pad * 2)
-    } else {
-      // Navegadores sin ctx.filter: reducir varias veces a la mitad y volver a ampliar da un
-      // desenfoque suave (no es gaussiano exacto, pero no deja ver una segunda copia).
-      let w = BLUR_W
-      let h = BLUR_H
-      let from: CanvasImageSource = this.small
-      const step = makeCanvas(1, 1)
-      for (let i = 0; i < 3; i++) {
-        w = Math.max(8, Math.round(w / 2))
-        h = Math.max(5, Math.round(h / 2))
-        step.width = w
-        step.height = h
-        const c = step.getContext('2d')
-        if (!c) break
-        c.imageSmoothingEnabled = true
-        c.drawImage(from, 0, 0, w, h)
-        from = step
-      }
-      bctx.imageSmoothingEnabled = true
-      bctx.imageSmoothingQuality = 'high'
-      bctx.drawImage(from, -pad, -pad, BLUR_W + pad * 2, BLUR_H + pad * 2)
-    }
-    bctx.restore()
+/** Instantes de presentación de todos los fotogramas del vídeo, o `null` si no es un MP4 H.264 legible. */
+export async function loadFrameTimes(url: string | undefined): Promise<number[] | null> {
+  if (!url) return null
+  try {
+    const response = await fetch(url)
+    const track = parseMp4(await response.arrayBuffer())
+    if (!track) return null
+    const times = track.samples.map((sample) => sample.pts).sort((x, y) => x - y)
+    return times.filter((time, i) => i === 0 || time - times[i - 1] > 0.0005)
+  } catch {
+    return null
   }
 }

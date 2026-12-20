@@ -647,6 +647,19 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   pointer-events: none;
 }
 
+/* Por defecto (se desactiva con ?nolive): el vídeo existe de verdad para el compositor (4 px, casi transparente)
+   en lugar de estar oculto, para que Chrome lo avance por vsync y no solo cuando el canvas lo pide.
+   Medido (replay real, 4 pares alternados): ~65 fotogramas descartados frente a ~189 con el vídeo a opacity 0. */
+.replay-source.replay-source--live {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  width: 4px;
+  height: 4px;
+  opacity: 0.02;
+  z-index: 1;
+}
+
 .scene-jump-bar.has-replay {
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }

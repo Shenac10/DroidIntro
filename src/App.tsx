@@ -15,6 +15,10 @@ import {
 import { EXPORT_PRESETS, EXPORT_RESOLUTIONS, EXPORT_FRAME_RATES, exportIntroVideo, type ExportPreset } from './engine/videoExporter'
 import { buildTimelineCues, scheduleSoundCue, MAP_PREVIEW_VOLUME, SFX_GAIN } from './engine/audioCues'
 import { LiveReplayFrames } from './engine/replayFrames'
+import { DecodeAheadReplay } from './engine/decodeAhead'
+import { createPlayheadStore } from './playhead'
+import { ReplayDiag } from './ReplayDiag'
+import { SceneChips, ScrubBar, StageLabel, TimeReadout } from './PlaybackBar'
 
 function loadCorsImage(url: string): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
@@ -53,6 +57,13 @@ type PreviewQualityId = (typeof PREVIEW_QUALITIES)[number]['id']
 
 /** Volume of the recording's own sound in the preview (the export uses the same level). */
 const REPLAY_PREVIEW_VOLUME = 0.9
+/**
+ * La línea de tiempo nunca se adelanta más de esto (s) al vídeo mientras este arranca, hace un seek o
+ * se queda sin datos; cuando el vídeo corre, la línea de tiempo lo sigue ajustando como mucho este
+ * porcentaje de su velocidad (así no hay saltos visibles en las transiciones).
+ */
+const REPLAY_START_LEASH = 0.35
+const REPLAY_CLOCK_SLEW = 0.1
 /** Longer recordings still work, but they take a long time to export and use a lot of memory. */
 const REPLAY_LONG_WARNING_SECONDS = 180
 
@@ -115,7 +126,10 @@ function App() {
 
   const [playing, setPlaying] = useState(true)
   const [audioEnabled, setAudioEnabled] = useState(false)
+  // Solo se actualiza al hacer seek o al pausar: durante la reproducción el tiempo vive en `timeRef`
+  // y en `playhead` (que no renderiza <App>).
   const [timelineTime, setTimelineTime] = useState(0)
+  const playhead = useMemo(() => createPlayheadStore(), [])
   const [preset, setPreset] = useState<ExportPreset>(EXPORT_PRESETS[0])
   const [exporting, setExporting] = useState(false)
   const [exportProgress, setExportProgress] = useState(0)
@@ -137,12 +151,27 @@ function App() {
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const replayVideoRef = useRef<HTMLVideoElement | null>(null)
+  const diagEnabled = useMemo(() => new URLSearchParams(window.location.search).has('diag'), [])
+  // Opción `?decode`: el replay se decodifica por adelantado (WebCodecs) y la app elige el fotograma de su
+  // propio reloj; el sonido va aparte. Si no se puede (formato, navegador, error), se usa el <video> de siempre.
+  const useDecodeAhead = useMemo(() => new URLSearchParams(window.location.search).has('decode'), [])
+  const decodeRef = useRef<DecodeAheadReplay | null>(null)
+  const decodeTokenRef = useRef(0)
+  const [decodeReady, setDecodeReady] = useState(false)
+  const replayAudioRef = useRef<HTMLAudioElement | null>(null)
+  const releaseDecode = useCallback(() => {
+    decodeTokenRef.current++
+    decodeRef.current?.dispose()
+    decodeRef.current = null
+    setDecodeReady(false)
+  }, [])
+  useEffect(() => () => { decodeRef.current?.dispose(); decodeRef.current = null }, [])
+  const liveVideo = useMemo(() => !new URLSearchParams(window.location.search).has('nolive'), [])
   const timelineRef = useRef(timeline)
   const playingRef = useRef(true)
   const exportingRef = useRef(false)
   const liveFramesRef = useRef<LiveReplayFrames | null>(null)
   /** Duración media de un fotograma de pantalla (para decidir si interpolar). */
-  const displayIntervalRef = useRef(1 / 60)
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const audioContextRef = useRef<AudioContext | null>(null)
   const texturesRef = useRef<RenderTextures>({
@@ -166,7 +195,12 @@ function App() {
 
   useEffect(() => {
     playingRef.current = playing
-  }, [playing])
+    if (!playing) {
+      // Paused: the still frame and the parked recording follow `timelineTime`, so bring it up to date.
+      setTimelineTime(timeRef.current)
+      playhead.set(timeRef.current)
+    }
+  }, [playing, playhead])
 
   useEffect(() => () => {
     if (replayUrl) URL.revokeObjectURL(replayUrl)
@@ -192,11 +226,19 @@ function App() {
     if (!video || !replayUrl || !replayDuration) return null
     let frame: ReplayInput['frame'] = null
     const live = liveFramesRef.current
-    if (time !== undefined && playingRef.current && !exportingRef.current && live?.hasFrames()) {
-      frame = live.get(time - timelineRef.current.replayStart, displayIntervalRef.current)
+    const decoder = decodeRef.current
+    const playingNow = time !== undefined && playingRef.current && !exportingRef.current
+    if (playingNow && decoder && !decoder.failed) {
+      // Fotograma ya decodificado que corresponde al reloj de la app (sin depender del vídeo).
+      const t = time - timeline.replayStart
+      decoder.update(t)
+      const bitmap = decoder.frameAt(t)
+      if (bitmap) frame = { a: bitmap, b: null, mix: 0, width: decoder.width, height: decoder.height, key: Math.floor(Math.max(0, t) * 12) }
+    } else if (playingNow && live?.hasFrames()) {
+      frame = live.get()
     }
     return { video, duration: replayDuration, url: replayUrl, frame }
-  }, [replayUrl, replayDuration])
+  }, [replayUrl, replayDuration, timeline])
 
   useEffect(() => {
     let cancelled = false
@@ -318,30 +360,35 @@ function App() {
       const rawDt = (now - lastTs) / 1000
       const dt = Math.min(0.05, rawDt)
       lastTs = now
-      if (rawDt > 0.002 && rawDt < 0.1) {
-        displayIntervalRef.current = displayIntervalRef.current * 0.92 + rawDt * 0.08
-      }
+      liveFramesRef.current?.pushFrameTime(rawDt)
+      if (decodeRef.current?.failed) releaseDecode()
       if (playing && !exporting) {
+        let clock = timeRef.current + dt
         const replayVideo = replayVideoRef.current
-        const replayTime = timeRef.current - timeline.replayStart
-        if (
-          timeline.hasReplay &&
-          replayDuration !== null &&
-          replayVideo &&
-          !replayVideo.paused &&
-          !replayVideo.seeking &&
-          replayTime >= 0 &&
-          replayTime < replayDuration
-        ) {
-          // During gameplay, use the media element as the master clock. This
-          // avoids fighting the decoder with per-frame seeks/rate corrections.
-          timeRef.current = timeline.replayStart + replayVideo.currentTime
-        } else {
-          timeRef.current = (timeRef.current + dt) % timeline.total
+        if (timeline.hasReplay && replayDuration !== null && replayVideo && !decodeReady) {
+          const target = clock - timeline.replayStart
+          if (target >= 0 && target < replayDuration) {
+            // The recording (and its sound) is the truth, but the timeline never jumps to it: while
+            // the video is starting / seeking / buffering the timeline waits at most a moment, and
+            // once it runs the timeline eases towards it by a few percent per frame.
+            const videoClock = timeline.replayStart + replayVideo.currentTime
+            const running = !replayVideo.paused && !replayVideo.seeking && replayVideo.readyState >= 3
+            if (!running) {
+              clock = Math.min(clock, videoClock + REPLAY_START_LEASH)
+            } else {
+              const error = videoClock - clock
+              if (Math.abs(error) > 0.6) clock = videoClock
+              else {
+                const maxStep = dt * REPLAY_CLOCK_SLEW
+                clock += Math.max(-maxStep, Math.min(maxStep, error))
+              }
+            }
+          }
         }
-        if (now - lastUiSync > 240) {
+        timeRef.current = clock % timeline.total
+        if (now - lastUiSync > 200) {
           lastUiSync = now
-          setTimelineTime(timeRef.current)
+          playhead.set(timeRef.current)
         }
       }
       draw()
@@ -355,7 +402,7 @@ function App() {
     return () => {
       if (rafId) cancelAnimationFrame(rafId)
     }
-  }, [playing, exporting, profile, selectedScore, mapData, beatmap, accentPrimary, accentSecondary, materialYou, assetsVersion, previewQuality, timeline, getReplayInput, frameTick])
+  }, [playing, exporting, profile, selectedScore, mapData, beatmap, accentPrimary, accentSecondary, materialYou, assetsVersion, previewQuality, timeline, replayDuration, getReplayInput, frameTick, playhead, decodeReady, releaseDecode])
 
   useEffect(() => {
     if (playing || exporting) return
@@ -385,7 +432,8 @@ function App() {
     const clamped = Math.max(0, Math.min(total - 0.01, seconds))
     timeRef.current = clamped
     setTimelineTime(clamped)
-  }, [])
+    playhead.set(clamped)
+  }, [playhead])
 
   const handleSelectScore = useCallback(async (score: OsuDroidScore, jumpToResults = false) => {
     const requestId = ++mapRequestRef.current
@@ -551,8 +599,18 @@ function App() {
       return
     }
     setReplayError('')
+    releaseDecode()
     setReplayMeta({ name: file.name, duration: null, width: 0, height: 0 })
     setReplayUrl(URL.createObjectURL(file))
+    if (useDecodeAhead) {
+      const token = decodeTokenRef.current
+      void DecodeAheadReplay.create(file).then((decoder) => {
+        if (!decoder) return
+        if (token !== decodeTokenRef.current) { decoder.dispose(); return }
+        decodeRef.current = decoder
+        setDecodeReady(true)
+      }).catch(() => undefined)
+    }
   }
 
   function discardReplay() {
@@ -562,6 +620,7 @@ function App() {
       video.removeAttribute('src')
       video.load()
     }
+    releaseDecode()
     setReplayUrl(null)
     setReplayMeta(null)
     setReplayError('')
@@ -790,50 +849,56 @@ function App() {
     if (Math.abs(video.currentTime - target) > 0.001) video.currentTime = target
   }, [playing, exporting, timelineTime, timeline, replayUrl, replayDuration])
 
-  // Playing: el vídeo corre solo y se alinea con la línea de tiempo ajustando su velocidad
-  // (±8 %) en lugar de saltar con seeks, que son lo que provocaba los tirones. Solo se hace un seek
-  // si la diferencia es muy grande (p. ej. tras mover la barra).
+  // Playing: el vídeo corre solo y es la referencia de imagen y sonido; la línea de tiempo lo sigue
+  // suavemente (ver `tick`). Aquí solo se aparca antes, se arranca y se aparca después, SIN seeks
+  // durante la reproducción: los seeks eran lo que provocaba los tirones.
   useEffect(() => {
     const video = replayVideoRef.current
     if (!video || !replayUrl || !replayDuration || !playing || exporting) return
+    if (decodeReady) {
+      // Con decodificación por adelantado el vídeo no corre: la imagen sale de la cola y el sonido de <audio>.
+      video.pause()
+      return
+    }
     const { replayStart } = timeline
     let rafId = 0
 
+    /** Seek con red: se guarda el fotograma actual para no enseñar negro mientras el vídeo busca. */
+    const seekVideo = (time: number) => {
+      liveFramesRef.current?.hold()
+      video.currentTime = Math.max(0, time)
+      liveFramesRef.current?.reset()
+    }
+
     const sync = () => {
       const target = timeRef.current - replayStart
-      if (target < 0 || target >= replayDuration) {
+      if (target < 0) {
+        // Antes del replay: parado en el primer fotograma, listo para arrancar.
         if (!video.paused) video.pause()
         if (video.playbackRate !== 1) video.playbackRate = 1
-        // Rest on the first frame before the replay opens and on the last one after it.
-        const rest = target < 0 ? 0 : Math.max(0, replayDuration - 0.05)
-        if (!video.seeking && Math.abs(video.currentTime - rest) > 0.05) {
-          video.currentTime = rest
-          liveFramesRef.current?.reset()
-        }
+        if (!video.seeking && video.currentTime > 0.05) seekVideo(0)
+      } else if (target >= replayDuration) {
+        // Después: se queda en su último fotograma. No se hace seek (pararía el vídeo en plena transición).
+        if (!video.paused) video.pause()
+        if (video.playbackRate !== 1) video.playbackRate = 1
+        if (!video.seeking && video.currentTime < replayDuration - 0.6) seekVideo(replayDuration - 0.05)
       } else {
         const fade = Math.min(1, target / 0.4, (replayDuration - target) / 0.5)
         const volume = REPLAY_PREVIEW_VOLUME * Math.max(0, fade)
         if (video.muted !== !audioEnabled) video.muted = !audioEnabled
         if (Math.abs(video.volume - volume) > 0.01) video.volume = volume
+        if (video.playbackRate !== 1) video.playbackRate = 1
         if (video.paused) {
-          if (!video.seeking && Math.abs(video.currentTime - target) > 0.1) {
-            video.currentTime = Math.max(0, target)
-            liveFramesRef.current?.reset()
-          }
+          // Arranque (o reanudación tras mover la barra). Solo se busca si hay una diferencia real.
+          if (!video.seeking && Math.abs(video.currentTime - target) > 0.25) seekVideo(target)
           void video.play().catch(() => {
             // The browser refused sound-on playback: keep the picture moving without it.
             video.muted = true
             void video.play().catch(() => undefined)
           })
-        } else if (!video.seeking) {
-          const error = target - video.currentTime // > 0: el vídeo va por detrás
-          if (Math.abs(error) > 1) {
-            video.currentTime = target
-            liveFramesRef.current?.reset()
-          } else if (video.playbackRate !== 1) {
-            // Keep the media clock at a steady 1x; the canvas follows it during gameplay.
-            video.playbackRate = 1
-          }
+        } else if (!video.seeking && Math.abs(target - video.currentTime) > 1.2) {
+          // Solo si algo ha ido muy mal (la línea de tiempo ya sigue al vídeo por sí sola).
+          seekVideo(target)
         }
       }
       rafId = requestAnimationFrame(sync)
@@ -845,7 +910,38 @@ function App() {
       video.pause()
       video.playbackRate = 1
     }
-  }, [playing, exporting, audioEnabled, timeline, replayUrl, replayDuration])
+  }, [playing, exporting, audioEnabled, timeline, replayUrl, replayDuration, decodeReady])
+
+  // Sonido del replay en el modo de decodificación por adelantado: sigue al reloj de la app.
+  useEffect(() => {
+    const audio = replayAudioRef.current
+    if (!audio || !decodeReady || !audioEnabled || !playing || exporting || !replayDuration) {
+      audio?.pause()
+      return
+    }
+    const { replayStart } = timeline
+    let rafId = 0
+    const sync = () => {
+      const target = timeRef.current - replayStart
+      if (target < 0 || target >= replayDuration) {
+        if (!audio.paused) audio.pause()
+      } else {
+        const fade = Math.min(1, target / 0.4, (replayDuration - target) / 0.5)
+        const volume = REPLAY_PREVIEW_VOLUME * Math.max(0, fade)
+        if (Math.abs(audio.volume - volume) > 0.01) audio.volume = volume
+        if (!audio.seeking && Number.isFinite(audio.duration) && Math.abs(audio.currentTime - target) > 0.3) {
+          audio.currentTime = Math.min(target, Math.max(0, audio.duration - 0.05))
+        }
+        if (audio.paused) void audio.play().catch(() => undefined)
+      }
+      rafId = requestAnimationFrame(sync)
+    }
+    rafId = requestAnimationFrame(sync)
+    return () => {
+      cancelAnimationFrame(rafId)
+      audio.pause()
+    }
+  }, [decodeReady, audioEnabled, playing, exporting, replayDuration, timeline])
 
   async function toggleAudio() {
     if (audioEnabled) {
@@ -866,14 +962,6 @@ function App() {
     setAudioEnabled(true)
   }
 
-  const resultsStart = 11 + timeline.resultsShift
-  const activeStage = timelineTime < 5
-    ? 'PLAYER'
-    : timelineTime < (timeline.hasReplay ? timeline.replayStart : 11)
-      ? 'BEATMAP'
-      : timeline.hasReplay && timelineTime < resultsStart
-        ? 'REPLAY'
-        : 'RESULTS'
   const totalSeconds = Math.round(timeline.total)
 
   return (
@@ -897,12 +985,10 @@ function App() {
           <section className="preview-panel">
             <div className="panel-heading">
               <div>
-                <span className="panel-label">REALTIME CANVAS STAGE · {activeStage}</span>
+                <StageLabel store={playhead} timeline={timeline} />
                 <h2>Your introduction</h2>
               </div>
-              <span className="preview-status">
-                {timelineTime.toFixed(1)}s / {timeline.total.toFixed(0)}s
-              </span>
+              <TimeReadout store={playhead} total={timeline.total} />
             </div>
 
             <div className="preview canvas-stage">
@@ -914,10 +1000,11 @@ function App() {
               />
             </div>
             <audio ref={audioRef} preload="auto" />
+            <audio ref={replayAudioRef} src={decodeReady && replayUrl ? replayUrl : undefined} preload="auto" />
             {/* Only a source of frames for the canvas (and of sound); it is never shown itself. */}
             <video
               ref={replayVideoRef}
-              className="replay-source"
+              className={liveVideo ? 'replay-source replay-source--live' : 'replay-source'}
               src={replayUrl ?? undefined}
               preload="auto"
               playsInline
@@ -930,6 +1017,7 @@ function App() {
               onError={handleReplayError}
             />
 
+            {diagEnabled && <ReplayDiag videoRef={replayVideoRef} decodeRef={decodeRef} />}
             <div className="player-controls">
               <button
                 type="button"
@@ -947,57 +1035,18 @@ function App() {
                 {playing ? 'Pause' : 'Play'}
               </button>
 
-              <input
-                type="range"
-                className="scrubber"
-                min={0}
-                max={timeline.total - 0.05}
-                step={0.05}
-                value={timelineTime}
+              <ScrubBar
+                store={playhead}
+                total={timeline.total}
                 disabled={exporting}
-                onChange={(e) => {
+                onScrub={(seconds) => {
                   setPlaying(false)
-                  seekTo(Number(e.target.value))
+                  seekTo(seconds)
                 }}
               />
             </div>
 
-            <div className={`scene-jump-bar${timeline.hasReplay ? ' has-replay' : ''}`}>
-              <button
-                type="button"
-                className={`scene-chip ${activeStage === 'PLAYER' ? 'active' : ''}`}
-                onClick={() => seekTo(0.8)}
-                disabled={exporting}
-              >
-                01 · Player (0–5s)
-              </button>
-              <button
-                type="button"
-                className={`scene-chip ${activeStage === 'BEATMAP' ? 'active' : ''}`}
-                onClick={() => seekTo(5.8)}
-                disabled={exporting}
-              >
-                02 · Beatmap (5–{timeline.hasReplay ? Math.round(timeline.replayStart) : 11}s)
-              </button>
-              {timeline.hasReplay && (
-                <button
-                  type="button"
-                  className={`scene-chip ${activeStage === 'REPLAY' ? 'active' : ''}`}
-                  onClick={() => seekTo(timeline.replayStart + 1)}
-                  disabled={exporting}
-                >
-                  03 · Replay ({Math.round(timeline.replayStart)}–{Math.round(resultsStart)}s)
-                </button>
-              )}
-              <button
-                type="button"
-                className={`scene-chip ${activeStage === 'RESULTS' ? 'active' : ''}`}
-                onClick={() => seekTo(11.8 + timeline.resultsShift)}
-                disabled={exporting}
-              >
-                {timeline.hasReplay ? '04' : '03'} · Results ({Math.round(resultsStart)}–{totalSeconds}s)
-              </button>
-            </div>
+            <SceneChips store={playhead} timeline={timeline} disabled={exporting} onSeek={(seconds) => seekTo(seconds)} />
 
             <div className="preview-quality">
               <label htmlFor="preview-quality">PREVIEW QUALITY</label>
