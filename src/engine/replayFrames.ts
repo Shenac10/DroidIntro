@@ -121,20 +121,14 @@ export class RefreshEstimator {
   }
 }
 
-/** Tolerancia para considerar "entera" la proporción entre FPS del vídeo y de la pantalla. */
-const INTEGER_RATIO_TOLERANCE = 0.12
-
 /**
- * ¿Hace falta mezclar fotogramas? Solo cuando el vídeo tiene menos FPS que la pantalla Y la
- * proporción no es entera (24 fps en 60 Hz, 60 fps en 90 Hz…): ahí la cadencia es irregular
- * por naturaleza. Con proporción entera (30 en 60, 60 en 120) repetir el fotograma es perfecto,
- * y mezclar solo añadiría imágenes dobles.
+ * ¿Hace falta mezclar fotogramas? Siempre que el vídeo tenga menos FPS que la pantalla (o que la
+ * exportación): 30 fps en 60 Hz, 24 en 60, 60 en 120… Discord y otros servicios recodifican los vídeos a
+ * pocos FPS, y repetir el mismo fotograma se ve a saltos; mezclar con el siguiente reparte el movimiento.
  */
 export function needsFrameBlend(videoInterval: number, outputInterval: number): boolean {
   if (!REPLAY_FRAME_BLEND || videoInterval <= 0 || outputInterval <= 0) return false
-  const ratio = videoInterval / outputInterval
-  if (ratio < 1.2) return false
-  return Math.abs(ratio - Math.round(ratio)) > INTEGER_RATIO_TOLERANCE
+  return videoInterval / outputInterval >= 1.2
 }
 
 /**
@@ -265,6 +259,16 @@ export class LiveReplayFrames {
 
   hasFrames(): boolean {
     return this.video.readyState >= 2 || this.hasFallback
+  }
+
+  /** Duración estimada de un fotograma de pantalla (s). */
+  get screenInterval(): number {
+    return this.refresh.nominal
+  }
+
+  /** El dispositivo no da abasto: mejor no mezclar fotogramas. */
+  get overloaded(): boolean {
+    return this.refresh.overloaded
   }
 
   /** Duración medida de un fotograma del vídeo (0 si aún no se sabe). */
@@ -534,6 +538,49 @@ export class ExactReplayFrames {
     this.cache.clear()
     this.lastIndex = -1
   }
+}
+
+/**
+ * Instante (s) del primer fotograma tal y como lo presenta el navegador, o `null` si no se puede saber.
+ *
+ * Los MP4 de FPS variable (Discord, grabaciones de pantalla…) suelen empezar con un retraso, una lista de
+ * edición o B-frames, y cada reproductor lo normaliza a su manera. Comparar este valor con el primer
+ * instante leído del archivo da el desfase real y permite alinear los tiempos del archivo con los del <video>.
+ */
+export async function measureFirstFrameTime(video: HTMLVideoElement, timeoutMs = 4000): Promise<number | null> {
+  const v = video as VideoWithFrameCallback
+  if (!supportsVideoFrameCallback(video)) return null
+  const deadline = performance.now() + timeoutMs
+  if (video.readyState < 2) {
+    await new Promise<void>((resolve) => {
+      const done = () => { clearTimeout(timer); video.removeEventListener('loadeddata', done); resolve() }
+      const timer = setTimeout(done, timeoutMs)
+      video.addEventListener('loadeddata', done)
+    })
+  }
+  if (video.readyState < 2) return null
+  const remaining = Math.max(500, deadline - performance.now())
+  return new Promise<number | null>((resolve) => {
+    let handle = 0
+    const timer = setTimeout(() => {
+      if (handle && v.cancelVideoFrameCallback) v.cancelVideoFrameCallback(handle)
+      resolve(null)
+    }, remaining)
+    handle = v.requestVideoFrameCallback!((_now, meta) => {
+      clearTimeout(timer)
+      resolve(Number.isFinite(meta.mediaTime) ? meta.mediaTime : null)
+    })
+    // El seek obliga al navegador a presentar el primer fotograma, aunque ya estuviera en pantalla.
+    video.currentTime = 0
+  })
+}
+
+/** Desplaza los instantes leídos del archivo para que el primero coincida con `measured`. Sin cambios si es dudoso. */
+export function alignFrameTimes(times: number[], measured: number | null): number[] {
+  if (measured === null || times.length === 0) return times
+  const shift = measured - times[0]
+  if (Math.abs(shift) < 0.0005 || Math.abs(shift) > 2) return times
+  return times.map((time) => time + shift)
 }
 
 /** Instantes de presentación de todos los fotogramas del vídeo, o `null` si no es un MP4 H.264 legible. */

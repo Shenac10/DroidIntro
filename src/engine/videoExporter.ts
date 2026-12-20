@@ -1,4 +1,4 @@
-import { ExactReplayFrames, detectFrameGrid, loadFrameTimes } from './replayFrames'
+import { ExactReplayFrames, alignFrameTimes, detectFrameGrid, loadFrameTimes, measureFirstFrameTime } from './replayFrames'
 import { getTimeline, renderFrame, type RenderInput, type ReplayInput, type Timeline } from './cinematicRenderer'
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer'
 import { buildTimelineCues, scheduleSoundCue, MAP_PREVIEW_VOLUME, SFX_GAIN } from './audioCues'
@@ -673,7 +673,11 @@ async function exportExact(
       const grid = await detectFrameGrid(replayVideo).catch(() => null)
       checkAbort()
       // En vídeos de FPS variable (sin rejilla) se leen los tiempos exactos de cada fotograma del contenedor.
-      const times = grid ? null : await loadFrameTimes(input.replay.url)
+      let times = grid ? null : await loadFrameTimes(input.replay.url)
+      if (times) {
+        // Alinea los tiempos leídos del archivo con los que usa el <video> al hacer seek.
+        times = alignFrameTimes(times, await measureFirstFrameTime(replayVideo).catch(() => null))
+      }
       checkAbort()
       replayFrames = new ExactReplayFrames(replayVideo, input.replay.duration, grid, times)
     }

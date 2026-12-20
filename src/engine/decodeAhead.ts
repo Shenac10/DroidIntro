@@ -51,7 +51,7 @@ export class DecodeAheadReplay {
   /** Índices (orden de decodificación) de los fotogramas clave. */
   private readonly keyIndices: number[]
   private readonly meanInterval: number
-  private readonly firstPts: number
+  private firstPts: number
   private decoder: VideoDecoder | null = null
   private generation = 0
   private feedIndex = 0
@@ -97,6 +97,18 @@ export class DecodeAheadReplay {
     return { ...this.counters, buffered: this.frames.length }
   }
 
+  /**
+   * Alinea los tiempos del archivo con los del <video>: `measured` es el instante del primer fotograma según el
+   * navegador. Hay que llamarlo antes de empezar a decodificar. Corrige los desfases (retraso inicial,
+   * listas de edición, B-frames) de los vídeos de FPS variable.
+   */
+  alignFirstFrame(measured: number): void {
+    const shift = measured - this.firstPts
+    if (!Number.isFinite(shift) || Math.abs(shift) < 0.0005 || Math.abs(shift) > 2) return
+    for (const sample of this.samples) sample.pts += shift
+    this.firstPts += shift
+  }
+
   /** Debe llamarse en cada fotograma de pantalla con el instante del replay (s). */
   update(time: number): void {
     if (this.failed || this.disposed) return
@@ -137,6 +149,30 @@ export class DecodeAheadReplay {
       if (lateMs > this.counters.maxLateMs) this.counters.maxLateMs = lateMs
     }
     return best.bitmap
+  }
+
+  /**
+   * Como `frameAt`, pero si el vídeo tiene menos FPS que la pantalla devuelve también el fotograma
+   * siguiente y su peso (interpolación). `screenInterval`: duración de un fotograma de pantalla (s).
+   * Los fotogramas ya están decodificados por adelantado, así que mezclar no cuesta decodificación extra.
+   */
+  framePairAt(time: number, screenInterval: number, blend = true): { a: ImageBitmap; b: ImageBitmap | null; mix: number } | null {
+    const a = this.frameAt(time)
+    if (!a) return null
+    if (!blend) return { a, b: null, mix: 0 }
+    const t = Math.max(time, this.firstPts)
+    let prev: Decoded | null = null
+    let next: Decoded | null = null
+    for (const f of this.frames) {
+      if (f.pts <= t + 0.0005) prev = f
+      else { next = f; break }
+    }
+    if (!prev || !next || prev.bitmap !== a) return { a, b: null, mix: 0 }
+    const span = next.pts - prev.pts
+    if (span < screenInterval * 1.2 || span > 0.25) return { a, b: null, mix: 0 }
+    const mix = (t - prev.pts) / span
+    if (mix < 0.02) return { a, b: null, mix: 0 }
+    return { a, b: next.bitmap, mix: Math.min(1, mix) }
   }
 
   dispose(): void {

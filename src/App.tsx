@@ -14,7 +14,7 @@ import {
 } from './engine/cinematicRenderer'
 import { EXPORT_PRESETS, EXPORT_RESOLUTIONS, EXPORT_FRAME_RATES, exportIntroVideo, type ExportPreset } from './engine/videoExporter'
 import { buildTimelineCues, scheduleSoundCue, MAP_PREVIEW_VOLUME, SFX_GAIN } from './engine/audioCues'
-import { LiveReplayFrames } from './engine/replayFrames'
+import { LiveReplayFrames, measureFirstFrameTime } from './engine/replayFrames'
 import { DecodeAheadReplay } from './engine/decodeAhead'
 import { createPlayheadStore } from './playhead'
 import { ReplayDiag } from './ReplayDiag'
@@ -232,8 +232,9 @@ function App() {
       // Fotograma ya decodificado que corresponde al reloj de la app (sin depender del vídeo).
       const t = time - timeline.replayStart
       decoder.update(t)
-      const bitmap = decoder.frameAt(t)
-      if (bitmap) frame = { a: bitmap, b: null, mix: 0, width: decoder.width, height: decoder.height, key: Math.floor(Math.max(0, t) * 12) }
+      // Interpolación: si el vídeo tiene menos FPS que la pantalla se mezcla con el siguiente fotograma.
+      const pair = decoder.framePairAt(t, live?.screenInterval ?? 1 / 60, !(live?.overloaded ?? false))
+      if (pair) frame = { a: pair.a, b: pair.b, mix: pair.mix, width: decoder.width, height: decoder.height, key: Math.floor(Math.max(0, t) * 12) }
     } else if (playingNow && live?.hasFrames()) {
       frame = live.get()
     }
@@ -331,6 +332,7 @@ function App() {
   useEffect(() => {
     let rafId = 0
     let lastTs = performance.now()
+    let smoothDt = 0
     let lastUiSync = 0
     const canvas = canvasRef.current
     const ctx = canvas?.getContext('2d', { alpha: false, desynchronized: true }) ?? null
@@ -358,7 +360,12 @@ function App() {
 
     const tick = (now: number) => {
       const rawDt = (now - lastTs) / 1000
-      const dt = Math.min(0.05, rawDt)
+      // El avance se suaviza un poco (el rAF tiene jitter de ±1-2 ms): la animación va más pareja.
+      const clampedDt = Math.min(0.05, rawDt)
+      const dt = smoothDt > 0 && clampedDt > smoothDt * 0.5 && clampedDt < smoothDt * 2
+        ? smoothDt * 0.7 + clampedDt * 0.3
+        : clampedDt
+      smoothDt = dt
       lastTs = now
       liveFramesRef.current?.pushFrameTime(rawDt)
       if (decodeRef.current?.failed) releaseDecode()
@@ -604,9 +611,14 @@ function App() {
     setReplayUrl(URL.createObjectURL(file))
     if (useDecodeAhead) {
       const token = decodeTokenRef.current
-      void DecodeAheadReplay.create(file).then((decoder) => {
+      void DecodeAheadReplay.create(file).then(async (decoder) => {
         if (!decoder) return
         if (token !== decodeTokenRef.current) { decoder.dispose(); return }
+        // Alinea los tiempos del archivo con los que muestra el <video> (FPS variable, retrasos iniciales…).
+        const video = replayVideoRef.current
+        const measured = video ? await measureFirstFrameTime(video).catch(() => null) : null
+        if (token !== decodeTokenRef.current) { decoder.dispose(); return }
+        if (measured !== null) decoder.alignFirstFrame(measured)
         decodeRef.current = decoder
         setDecodeReady(true)
       }).catch(() => undefined)
