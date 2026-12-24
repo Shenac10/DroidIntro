@@ -8,7 +8,7 @@
  */
 
 import { parseMp4, type Mp4Sample, type Mp4VideoTrack } from './mp4Demux'
-import type { ReplayFrame } from './replayFrames'
+import { replayOptions, type ReplayFrame } from './replayFrames'
 
 /** Segundos de vídeo decodificados por delante del instante actual. */
 const AHEAD = 0.5
@@ -164,7 +164,7 @@ export class DecodeAheadReplay {
   framePairAt(time: number, screenInterval: number, blend = true): { a: ImageBitmap; b: ImageBitmap | null; mix: number } | null {
     const a = this.frameAt(time)
     if (!a) return null
-    if (!blend) return { a, b: null, mix: 0 }
+    if (!blend || !replayOptions.blend) return { a, b: null, mix: 0 }
     const t = Math.max(time, this.firstPts)
     let prev: Decoded | null = null
     let next: Decoded | null = null

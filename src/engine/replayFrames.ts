@@ -24,8 +24,8 @@ export interface ReplayFrame {
   key: number
 }
 
-/** Si es false, no se interpolan fotogramas (se muestra el más cercano). */
-export const REPLAY_FRAME_BLEND = true
+/** Opciones del replay elegidas por el usuario. `blend`: interpolar fotogramas. */
+export const replayOptions = { blend: true }
 
 type VideoWithFrameCallback = HTMLVideoElement & {
   requestVideoFrameCallback?: (cb: (now: number, meta: { mediaTime: number }) => void) => number
@@ -127,7 +127,7 @@ export class RefreshEstimator {
  * pocos FPS, y repetir el mismo fotograma se ve a saltos; mezclar con el siguiente reparte el movimiento.
  */
 export function needsFrameBlend(videoInterval: number, outputInterval: number): boolean {
-  if (!REPLAY_FRAME_BLEND || videoInterval <= 0 || outputInterval <= 0) return false
+  if (!replayOptions.blend || videoInterval <= 0 || outputInterval <= 0) return false
   return videoInterval / outputInterval >= 1.2
 }
 
@@ -290,7 +290,7 @@ export class LiveReplayFrames {
     const wanted = this.active && !overloaded && needsFrameBlend(this.interval, this.refresh.nominal)
     const nowMs = performance.now()
     // Histéresis: tras un cambio se mantiene el modo; solo la sobrecarga lo apaga de inmediato.
-    if (wanted !== this.blendOn && (nowMs >= this.blendHoldUntil || (!wanted && overloaded))) {
+    if (wanted !== this.blendOn && (nowMs >= this.blendHoldUntil || (!wanted && (overloaded || !replayOptions.blend)))) {
       this.blendOn = wanted
       this.blendHoldUntil = nowMs + BLEND_HOLD_MS
       if (wanted) this.startCapture()
@@ -494,7 +494,7 @@ export class ExactReplayFrames {
       this.lastIndex = index
       let b: HTMLCanvasElement | null = null
       let mix = 0
-      if (REPLAY_FRAME_BLEND && repeated && index + 1 < times.length) {
+      if (replayOptions.blend && repeated && index + 1 < times.length) {
         const span = times[index + 1] - times[index]
         const m = span > 0 ? (t - times[index]) / span : 0
         if (m > 0.05 && m < 0.98) {
@@ -526,7 +526,7 @@ export class ExactReplayFrames {
     const a = await this.load(index)
     if (!a) return null
 
-    const blend = REPLAY_FRAME_BLEND && grid.interval > outputInterval * 1.2 && phase > 0.02
+    const blend = replayOptions.blend && grid.interval > outputInterval * 1.2 && phase > 0.02
     let b: HTMLCanvasElement | null = null
     if (blend && (index + 1) * grid.interval + grid.offset < this.duration) b = await this.load(index + 1)
     this.frame = { a, b, mix: b ? phase : 0, width: a.width, height: a.height, key: Math.floor(t * BACKDROP_RATE) }

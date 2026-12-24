@@ -14,7 +14,7 @@ import {
 } from './engine/cinematicRenderer'
 import { EXPORT_PRESETS, EXPORT_RESOLUTIONS, EXPORT_FRAME_RATES, exportIntroVideo, type ExportPreset } from './engine/videoExporter'
 import { buildTimelineCues, scheduleSoundCue, MAP_PREVIEW_VOLUME, SFX_GAIN } from './engine/audioCues'
-import { LiveReplayFrames, measureFirstFrameTime } from './engine/replayFrames'
+import { LiveReplayFrames, measureFirstFrameTime, replayOptions } from './engine/replayFrames'
 import { DecodeAheadReplay } from './engine/decodeAhead'
 import { createPlayheadStore } from './playhead'
 import { ReplayDiag } from './ReplayDiag'
@@ -145,6 +145,27 @@ function App() {
   const [replayError, setReplayError] = useState('')
   // Bumped when the recording shows a new frame while the preview is paused, to repaint the canvas.
   const [frameTick, setFrameTick] = useState(0)
+  // Interpolación de fotogramas del replay: se recuerda entre visitas.
+  const [replayBlend, setReplayBlend] = useState(() => {
+    let saved = true
+    try {
+      saved = localStorage.getItem('replay-blend') !== '0'
+    } catch {
+      // Sin almacenamiento: activada por defecto.
+    }
+    replayOptions.blend = saved
+    return saved
+  })
+  function toggleReplayBlend(enabled: boolean) {
+    replayOptions.blend = enabled
+    setReplayBlend(enabled)
+    setFrameTick((tick) => tick + 1)
+    try {
+      localStorage.setItem('replay-blend', enabled ? '1' : '0')
+    } catch {
+      // Sin almacenamiento: vale solo para esta visita.
+    }
+  }
   const replayDuration = replayMeta?.duration ?? null
   // 18 s without a replay; with one, the recording is inserted before the results.
   const timeline = useMemo(() => getTimeline(replayDuration), [replayDuration])
@@ -1193,6 +1214,16 @@ function App() {
               <span className="field-hint">
                 Con replay, la intro pasa de las estadísticas del mapa al vídeo y termina con los resultados de la play.
               </span>
+
+              <label className="field-hint">
+                <input
+                  type="checkbox"
+                  checked={replayBlend}
+                  disabled={exporting}
+                  onChange={(e) => toggleReplayBlend(e.target.checked)}
+                />{' '}
+                Interpolar fotogramas del archivo de replay
+              </label>
 
               {replayMeta && replayMeta.duration == null && !replayError && (
                 <span className="field-hint">Leyendo {replayMeta.name}…</span>

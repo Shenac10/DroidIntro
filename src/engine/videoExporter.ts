@@ -1,4 +1,4 @@
-import { ExactReplayFrames, REPLAY_FRAME_BLEND, alignFrameTimes, detectFrameGrid, loadFrameTimes, measureFirstFrameTime } from './replayFrames'
+import { ExactReplayFrames, replayOptions, alignFrameTimes, detectFrameGrid, loadFrameTimes, measureFirstFrameTime } from './replayFrames'
 import { DecodeAheadReplay } from './decodeAhead'
 import { getTimeline, renderFrame, type RenderInput, type ReplayInput, type Timeline } from './cinematicRenderer'
 import type { ReplayFrame } from './replayFrames'
@@ -711,7 +711,7 @@ async function exportExact(
         const visible = frameTime >= timeline.replayStart && frameTime <= timeline.replayVisibleEnd + 0.05
         let prepared: ReplayFrame | null = null
         if (visible && decoded) {
-          prepared = await decoded.frameForExport(frameTime - timeline.replayStart, outputInterval, REPLAY_FRAME_BLEND)
+          prepared = await decoded.frameForExport(frameTime - timeline.replayStart, outputInterval, replayOptions.blend)
           if (!prepared && decoded.failed) {
             // El decodificador falló a mitad: se sigue con el método por <video>.
             decoded.dispose()
